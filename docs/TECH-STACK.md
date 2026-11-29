@@ -61,6 +61,7 @@
 | `SUPABASE_URL` | `https://<project_ref>.supabase.co` | For the Storage API. |
 | `SUPABASE_SERVICE_ROLE_KEY` | (secret) | **Server only.** Never log it. |
 | `SUPABASE_STORAGE_BUCKET` | `cvs` | Private bucket. |
+| `SUPABASE_AUDIO_BUCKET` | `audio` | Private bucket for spoken answer recordings. Streamed to the recruiter through the API only; the retention sweeper deletes recordings after 30 days and unsent uploads after 24 hours. |
 | `PUBLIC_APP_URL` | `https://talentscout-id.vercel.app` | Base for email links (`${PUBLIC_APP_URL}/s/<token>`) and `apply_url` (`${PUBLIC_APP_URL}/apply/<jobId>`). |
 | `FRONTEND_ORIGIN` | `https://talentscout-id.vercel.app,http://localhost:5173` | Allowed CORS origins for the two SSE `GET` routes only (REST is server-to-server), comma-separated. No wildcard. |
 | `BFF_SHARED_SECRET` | (secret, 32+ bytes) | Must equal the client's `BFF_SHARED_SECRET`. Only when `X-BFF-Secret` matches (constant-time) is `X-Forwarded-For` trusted as the applicant IP for the apply rate limit. Never log it. |
@@ -70,6 +71,8 @@
 | `LLM_BASE_URL` | `https://openrouter.ai/api/v1` | Later can be `http://localhost:11434/v1` (Ollama, post-MVP). |
 | `OPENROUTER_API_KEY` | (secret) | **Key #2 `talent-scout-app`**, not the OpenCode key. |
 | `MODELS_CONFIG_PATH` | `./config/models.yaml` | |
+| `TRANSCRIBE_MODE` | `groq` \| `fake` | Transcription of spoken answers. When unset it follows `LLM_MODE` (`openrouter` → `groq`, `fake` → `fake`), so CI and the client's integration job need nothing extra. |
+| `GROQ_API_KEY` | (secret) | **Required when `TRANSCRIBE_MODE=groq`**: the server refuses to boot without it. Turn on Zero Data Retention in Groq. Never log it; agents never hold it (the live gate is human-run). |
 | `EMAIL_MODE` | `log` (default) \| `gmail` | `log` = link printed to the log and returned by `resend-invite` for the dashboard. `gmail` = send via the Gmail API. |
 | `GMAIL_CLIENT_ID` | (OAuth client) | Only when `EMAIL_MODE=gmail`. |
 | `GMAIL_CLIENT_SECRET` | (secret) | Only when `EMAIL_MODE=gmail`. |

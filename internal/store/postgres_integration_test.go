@@ -38,6 +38,14 @@ func TestPostgresStore(t *testing.T) {
 	if err := migrations.Run(ctx, db, "up"); err != nil {
 		t.Fatalf("migrate up: %v", err)
 	}
+	var audioUploadsRLS bool
+	if err := db.QueryRowContext(ctx,
+		`SELECT relrowsecurity FROM pg_class WHERE oid = 'audio_uploads'::regclass`).Scan(&audioUploadsRLS); err != nil {
+		t.Fatalf("audio_uploads RLS lookup: %v", err)
+	}
+	if !audioUploadsRLS {
+		t.Fatal("audio_uploads must have RLS enabled")
+	}
 	db.Close()
 
 	pool, err := store.OpenPool(ctx, dsn)
@@ -49,11 +57,12 @@ func TestPostgresStore(t *testing.T) {
 	s := store.NewPostgres(pool)
 
 	job := domain.Job{
-		ID:          domain.NewID(),
-		Title:       "Senior Frontend Engineer",
-		Description: "Build the recruiter dashboard and the applicant screening experience.",
-		Rubric:      []domain.RubricCriterion{{Key: "frontend_depth", Label: "Frontend depth", Description: "Svelte/React", Weight: 2}},
-		Status:      domain.JobStatusOpen,
+		ID:                    domain.NewID(),
+		Title:                 "Senior Frontend Engineer",
+		Description:           "Build the recruiter dashboard and the applicant screening experience.",
+		Rubric:                []domain.RubricCriterion{{Key: "frontend_depth", Label: "Frontend depth", Description: "Svelte/React", Weight: 2}},
+		Status:                domain.JobStatusOpen,
+		SpokenEnglishRequired: true,
 	}
 	if err := s.CreateJob(ctx, job); err != nil {
 		t.Fatalf("CreateJob: %v", err)
@@ -65,7 +74,7 @@ func TestPostgresStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetJob: %v", err)
 	}
-	if got.Title != job.Title || len(got.Rubric) != 1 {
+	if got.Title != job.Title || len(got.Rubric) != 1 || !got.SpokenEnglishRequired {
 		t.Fatalf("GetJob = %+v", got)
 	}
 
@@ -79,6 +88,7 @@ func TestPostgresStore(t *testing.T) {
 	job.Title = "Staff Frontend Engineer"
 	job.Description = strings.Repeat("a", 9000)
 	job.Status = domain.JobStatusClosed
+	job.SpokenEnglishRequired = false
 	if err := s.UpdateJob(ctx, job); err != nil {
 		t.Fatalf("UpdateJob: %v", err)
 	}
@@ -86,7 +96,7 @@ func TestPostgresStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetJob after update: %v", err)
 	}
-	if updated.Title != job.Title || updated.Status != domain.JobStatusClosed || len(updated.Description) != 9000 {
+	if updated.Title != job.Title || updated.Status != domain.JobStatusClosed || len(updated.Description) != 9000 || updated.SpokenEnglishRequired {
 		t.Fatalf("GetJob after update = %+v", updated)
 	}
 	if err := s.UpdateJob(ctx, domain.Job{ID: domain.NewID()}); !errors.Is(err, store.ErrNotFound) {
@@ -160,21 +170,25 @@ func TestPostgresStore(t *testing.T) {
 		TokenHash:     "hash",
 		Status:        domain.SessionStatusInvited,
 		ExpiresAt:     expiresAt,
+		Voice:         true,
 	}
 	if err := s.CreateSession(ctx, session); err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	if got, err := s.GetSessionByTokenHash(ctx, "hash"); err != nil || got.ID != session.ID {
-		t.Fatalf("GetSessionByTokenHash = %+v, %v", got, err)
+	storedSession, err := s.GetSessionByTokenHash(ctx, "hash")
+	if err != nil || storedSession.ID != session.ID || !storedSession.Voice || storedSession.RecordingConsent != nil {
+		t.Fatalf("GetSessionByTokenHash = %+v, %v", storedSession, err)
 	}
 
 	startedAt := time.Now().UTC()
-	started, err := s.StartSession(ctx, session.ID, startedAt)
+	consent := true
+	started, err := s.StartSessionWithConsent(ctx, session.ID, startedAt, &consent)
 	if err != nil {
-		t.Fatalf("StartSession: %v", err)
+		t.Fatalf("StartSessionWithConsent: %v", err)
 	}
-	if started.Status != domain.SessionStatusActive || started.StartedAt == nil {
-		t.Fatalf("StartSession = %+v", started)
+	if started.Status != domain.SessionStatusActive || started.StartedAt == nil || !started.Voice ||
+		started.RecordingConsent == nil || !*started.RecordingConsent {
+		t.Fatalf("StartSessionWithConsent = %+v", started)
 	}
 	if _, err := s.StartSession(ctx, session.ID, startedAt); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("second StartSession = %v, want ErrConflict", err)
@@ -383,6 +397,16 @@ func TestPostgresStore(t *testing.T) {
 		t.Fatalf("stored entry = %+v, want %+v", messages[0].Entry, message.Entry)
 	}
 
+	// Recruiter playback looks the message up by id (S-V6); a wrong column would 404 every recording.
+	if got, err := s.GetMessage(ctx, message.ID); err != nil || got.ID != message.ID || got.SessionID != session.ID {
+		t.Fatalf("GetMessage = %+v, %v; want message %s", got, err, message.ID)
+	}
+	if _, err := s.GetMessage(ctx, domain.NewID()); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetMessage unknown = %v, want ErrNotFound", err)
+	}
+
+	testPostgresAudioUploads(ctx, t, s, session.ID, message.ID)
+
 	assessedAt := time.Now().UTC().Truncate(time.Microsecond)
 	auth := domain.Authenticity{
 		Level:      domain.AuthenticityLevelPossible,
@@ -401,6 +425,36 @@ func TestPostgresStore(t *testing.T) {
 	}
 	if !assessed.Authenticity.AssessedAt.Equal(assessedAt) {
 		t.Fatalf("assessed_at = %s, want %s", assessed.Authenticity.AssessedAt, assessedAt)
+	}
+
+	fluency := domain.Fluency{
+		WordsPerMinute:       132.4,
+		PauseRatio:           0.18,
+		FillerRate:           0.03,
+		TranscriptConfidence: 0.94,
+		Languages:            []string{"en", "id"},
+		Summary:              "Steady pace with a few pauses.",
+		SpokenAnswers:        2,
+		TypedAnswers:         1,
+		AssessedAt:           assessedAt,
+	}
+	if err := s.SetApplicationFluency(ctx, app.ID, &fluency); err != nil {
+		t.Fatalf("SetApplicationFluency: %v", err)
+	}
+	withFluency, err := s.GetApplication(ctx, app.ID)
+	if err != nil {
+		t.Fatalf("GetApplication after fluency: %v", err)
+	}
+	if withFluency.Fluency == nil || withFluency.Fluency.WordsPerMinute != 132.4 ||
+		withFluency.Fluency.TranscriptConfidence != 0.94 || len(withFluency.Fluency.Languages) != 2 ||
+		!withFluency.Fluency.AssessedAt.Equal(assessedAt) {
+		t.Fatalf("stored fluency = %+v, want the measured assessment", withFluency.Fluency)
+	}
+	if err := s.SetApplicationFluency(ctx, app.ID, nil); err != nil {
+		t.Fatalf("clear SetApplicationFluency: %v", err)
+	}
+	if cleared, err := s.GetApplication(ctx, app.ID); err != nil || cleared.Fluency != nil {
+		t.Fatalf("cleared fluency = %+v, %v; want null", cleared.Fluency, err)
 	}
 
 	scoreValue := 4
@@ -456,4 +510,193 @@ func testSchema(t *testing.T, dsn string) string {
 		schema = "test"
 	}
 	return schema
+}
+
+// testPostgresAudioUploads checks the retention SQL itself: which uploads are due
+// (sent after 30 days, unsent after 24 hours, never one already deleted), marking
+// one deleted, and attaching an upload to an answer.
+func testPostgresAudioUploads(ctx context.Context, t *testing.T, s *store.Postgres, sessionID, messageID string) {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	upload := func(uploadedAt time.Time, sent bool) store.AudioUpload {
+		id := domain.NewID()
+		u := store.AudioUpload{
+			ID:          id,
+			SessionID:   sessionID,
+			ObjectPath:  "sessions/" + sessionID + "/" + id + ".webm",
+			ContentType: "audio/webm",
+			SizeBytes:   1024,
+			DurationMS:  3000,
+			Transcript:  "a spoken answer",
+			Language:    "en",
+			CostUSD:     0.0001,
+			Stored:      true,
+			Counted:     true,
+			UploadedAt:  uploadedAt,
+		}
+		if sent {
+			u.MessageID = &messageID
+		}
+		return u
+	}
+	sentOld := upload(now.Add(-31*24*time.Hour), true)
+	sentNew := upload(now.Add(-29*24*time.Hour), true)
+	unsentOld := upload(now.Add(-25*time.Hour), false)
+	unsentNew := upload(now.Add(-23*time.Hour), false)
+	deleted := upload(now.Add(-40*24*time.Hour), false)
+	rejected := upload(now, false)
+	rejected.ID = domain.NewID()
+	rejected.ObjectPath = ""
+	rejected.DurationMS = 9000
+	rejected.CostUSD = 0.0002
+	rejected.Counted = false
+	rejected.Stored = false // the helper stores every upload; a rejected one never reached the bucket
+	rejected.Confidence = 0.93
+	rejected.Words = []domain.TranscriptWord{
+		{Word: "I", Start: 0.0, End: 0.2},
+		{Word: "spoke", Start: 0.3, End: 0.8},
+	}
+	for _, u := range []store.AudioUpload{sentOld, sentNew, unsentOld, unsentNew, deleted} {
+		if err := s.CreateAudioUpload(ctx, u); err != nil {
+			t.Fatalf("CreateAudioUpload: %v", err)
+		}
+	}
+	if err := s.CreateAudioUpload(ctx, rejected); err != nil {
+		t.Fatalf("CreateAudioUpload(rejected): %v", err)
+	}
+
+	// The new metadata round-trips, including counted=false for a rejected
+	// transcription that is billed but does not consume the budget, and the
+	// stored flag that tells a not_stored recording apart from a deleted one.
+	stored, err := s.GetAudioUpload(ctx, rejected.ID)
+	if err != nil {
+		t.Fatalf("GetAudioUpload(rejected): %v", err)
+	}
+	if stored.Transcript != rejected.Transcript || stored.Language != "en" || stored.CostUSD != rejected.CostUSD || stored.Counted {
+		t.Fatalf("rejected upload = %+v, want transcript/language/cost/counted=false", stored)
+	}
+	if stored.Stored {
+		t.Fatal("rejected upload stored = true, want false")
+	}
+	if len(stored.Words) != 2 || stored.Words[1].Word != "spoke" || stored.Words[1].End != 0.8 || stored.Confidence != 0.93 {
+		t.Fatalf("stored words = %+v confidence=%v, want the word timings", stored.Words, stored.Confidence)
+	}
+	if err := s.SetAudioUploadStored(ctx, rejected.ID, true); err != nil {
+		t.Fatalf("SetAudioUploadStored: %v", err)
+	}
+	if got, err := s.GetAudioUpload(ctx, rejected.ID); err != nil || !got.Stored {
+		t.Fatalf("stored flag = %v, %v; want true after SetAudioUploadStored", got.Stored, err)
+	}
+	if err := s.SetAudioUploadStored(ctx, domain.NewID(), true); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("SetAudioUploadStored unknown = %v, want ErrNotFound", err)
+	}
+	usage, err := s.GetAudioUsage(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("GetAudioUsage: %v", err)
+	}
+	if usage.DurationMS != 5*3000 {
+		t.Fatalf("usage duration = %d, want only the five counted uploads (15000ms)", usage.DurationMS)
+	}
+	if want := 5*0.0001 + 0.0002; usage.CostUSD < want-1e-12 || usage.CostUSD > want+1e-12 {
+		t.Fatalf("usage cost = %v, want every upload's cost (%v)", usage.CostUSD, want)
+	}
+	// Insert never stores deleted_at; only the sweeper's mark sets it.
+	if err := s.MarkAudioUploadDeleted(ctx, deleted.ID, now.Add(-time.Hour)); err != nil {
+		t.Fatalf("MarkAudioUploadDeleted(already deleted): %v", err)
+	}
+
+	dueIDs := func() map[string]bool {
+		t.Helper()
+		due, err := s.ListAudioUploadsDue(ctx, now.Add(-30*24*time.Hour), now.Add(-24*time.Hour))
+		if err != nil {
+			t.Fatalf("ListAudioUploadsDue: %v", err)
+		}
+		ids := map[string]bool{}
+		for _, u := range due {
+			ids[u.ID] = true
+		}
+		return ids
+	}
+	if got := dueIDs(); len(got) != 2 || !got[sentOld.ID] || !got[unsentOld.ID] {
+		t.Fatalf("due = %v, want only the 31-day sent and the 25-hour unsent upload", got)
+	}
+
+	if err := s.MarkAudioUploadDeleted(ctx, sentOld.ID, now); err != nil {
+		t.Fatalf("MarkAudioUploadDeleted: %v", err)
+	}
+	if got := dueIDs(); len(got) != 1 || !got[unsentOld.ID] {
+		t.Fatalf("due after mark = %v, want only the 25-hour unsent upload", got)
+	}
+	if got, err := s.GetAudioUpload(ctx, sentOld.ID); err != nil || got.DeletedAt == nil || !got.DeletedAt.Equal(now) {
+		t.Fatalf("deleted upload = %+v, %v; want deleted_at %s", got, err, now)
+	}
+
+	if err := s.AttachAudioUpload(ctx, unsentNew.ID, messageID); err != nil {
+		t.Fatalf("AttachAudioUpload: %v", err)
+	}
+	if got, err := s.GetAudioUpload(ctx, unsentNew.ID); err != nil || got.MessageID == nil || *got.MessageID != messageID {
+		t.Fatalf("attached upload = %+v, %v", got, err)
+	}
+	if err := s.AttachAudioUpload(ctx, unsentNew.ID, messageID); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("second AttachAudioUpload = %v, want ErrConflict", err)
+	}
+	if err := s.AttachAudioUpload(ctx, domain.NewID(), messageID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("unknown AttachAudioUpload = %v, want ErrNotFound", err)
+	}
+
+	// A spoken answer inserts the message and attaches the upload in one
+	// transaction; a second send of the same upload cannot also succeed.
+	spokenUpload := upload(now, false)
+	spokenUpload.ID = domain.NewID()
+	spokenUpload.ObjectPath = "sessions/" + sessionID + "/" + spokenUpload.ID + ".webm"
+	if err := s.CreateAudioUpload(ctx, spokenUpload); err != nil {
+		t.Fatalf("CreateAudioUpload(spoken): %v", err)
+	}
+	spoken := domain.Message{
+		ID:        domain.NewID(),
+		SessionID: sessionID,
+		Role:      domain.MessageRoleApplicant,
+		Kind:      domain.MessageKindAnswer,
+		Content:   spokenUpload.Transcript,
+		Entry:     &domain.MessageEntry{Mode: "spoken", SpeakingMS: 3000},
+	}
+	if err := s.CreateMessageWithAudioUpload(ctx, spoken, spokenUpload.ID); err != nil {
+		t.Fatalf("CreateMessageWithAudioUpload: %v", err)
+	}
+	if got, err := s.GetAudioUpload(ctx, spokenUpload.ID); err != nil || got.MessageID == nil || *got.MessageID != spoken.ID {
+		t.Fatalf("spoken upload = %+v, %v; want attached to %s", got, err, spoken.ID)
+	}
+	second := spoken
+	second.ID = domain.NewID()
+	if err := s.CreateMessageWithAudioUpload(ctx, second, spokenUpload.ID); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("second CreateMessageWithAudioUpload = %v, want ErrConflict", err)
+	}
+	if _, err := s.ListMessagesBySession(ctx, sessionID, false); err != nil {
+		t.Fatalf("ListMessagesBySession after attach: %v", err)
+	}
+
+	// The upload join used by the recruiter detail can read a session's uploads.
+	sessionUploads, err := s.ListAudioUploadsBySession(ctx, sessionID)
+	if err != nil {
+		t.Fatalf("ListAudioUploadsBySession: %v", err)
+	}
+	var found bool
+	for _, u := range sessionUploads {
+		if u.ID == spokenUpload.ID {
+			found = true
+			if !u.Stored || u.DurationMS != spokenUpload.DurationMS || u.Language != spokenUpload.Language {
+				t.Fatalf("joined upload = %+v, want stored metadata", u)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("ListAudioUploadsBySession did not return the attached upload")
+	}
+
+	// A rejected upload cannot be attached by the send transaction.
+	rejectedMessage := spoken
+	rejectedMessage.ID = domain.NewID()
+	if err := s.CreateMessageWithAudioUpload(ctx, rejectedMessage, rejected.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("CreateMessageWithAudioUpload(rejected) = %v, want ErrNotFound", err)
+	}
 }

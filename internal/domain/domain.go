@@ -96,13 +96,14 @@ type RubricCriterion struct {
 }
 
 type Job struct {
-	ID          string            `json:"id"`
-	Title       string            `json:"title"`
-	Description string            `json:"description"`
-	Rubric      []RubricCriterion `json:"rubric"`
-	Status      JobStatus         `json:"status"`
-	CreatedAt   time.Time         `json:"created_at"`
-	UpdatedAt   time.Time         `json:"updated_at"`
+	ID                    string            `json:"id"`
+	Title                 string            `json:"title"`
+	Description           string            `json:"description"`
+	Rubric                []RubricCriterion `json:"rubric"`
+	Status                JobStatus         `json:"status"`
+	SpokenEnglishRequired bool              `json:"spoken_english_required"`
+	CreatedAt             time.Time         `json:"created_at"`
+	UpdatedAt             time.Time         `json:"updated_at"`
 }
 
 type Application struct {
@@ -116,20 +117,23 @@ type Application struct {
 	DecisionNote string            `json:"decision_note"`
 	DecidedAt    *time.Time        `json:"decided_at"`
 	Authenticity *Authenticity     `json:"authenticity"`
+	Fluency      *Fluency          `json:"fluency"`
 	CreatedAt    time.Time         `json:"created_at"`
 }
 
 type Session struct {
-	ID            string        `json:"id"`
-	ApplicationID string        `json:"application_id"`
-	TokenHash     string        `json:"token_hash"`
-	Status        SessionStatus `json:"status"`
-	ExpiresAt     time.Time     `json:"expires_at"`
-	StartedAt     *time.Time    `json:"started_at"`
-	EndedAt       *time.Time    `json:"ended_at"`
-	FinishReason  *FinishReason `json:"finish_reason"`
-	QuestionCount int           `json:"question_count"`
-	CreatedAt     time.Time     `json:"created_at"`
+	ID               string        `json:"id"`
+	ApplicationID    string        `json:"application_id"`
+	TokenHash        string        `json:"token_hash"`
+	Status           SessionStatus `json:"status"`
+	ExpiresAt        time.Time     `json:"expires_at"`
+	StartedAt        *time.Time    `json:"started_at"`
+	EndedAt          *time.Time    `json:"ended_at"`
+	FinishReason     *FinishReason `json:"finish_reason"`
+	QuestionCount    int           `json:"question_count"`
+	Voice            bool          `json:"voice"`
+	RecordingConsent *bool         `json:"recording_consent"`
+	CreatedAt        time.Time     `json:"created_at"`
 }
 
 type Topic struct {
@@ -152,16 +156,55 @@ type Message struct {
 	Kind      MessageKind   `json:"kind"`
 	Content   string        `json:"content"`
 	Entry     *MessageEntry `json:"entry,omitempty"`
+	Audio     *MessageAudio `json:"audio,omitempty"`
 	CreatedAt time.Time     `json:"created_at"`
 }
 
-// MessageEntry holds the client-recorded typing/paste signals for an applicant
-// answer. It is advisory: the authenticity node only explains it to the
-// recruiter and never changes the interview flow or a score.
+type MessageEntryMode string
+
+const (
+	MessageEntryModeTyped  MessageEntryMode = "typed"
+	MessageEntryModeSpoken MessageEntryMode = "spoken"
+)
+
+type MessageEntryFallbackReason string
+
+const (
+	MessageEntryFallbackChoseText             MessageEntryFallbackReason = "chose_text"
+	MessageEntryFallbackDeclinedRecording     MessageEntryFallbackReason = "declined_recording"
+	MessageEntryFallbackMicrophoneUnavailable MessageEntryFallbackReason = "microphone_unavailable"
+	MessageEntryFallbackTranscriptionFailed   MessageEntryFallbackReason = "transcription_failed"
+)
+
+// MessageEntry holds the client-recorded signals for an applicant answer. It is
+// advisory: the authenticity node only explains it to the recruiter and never
+// changes the interview flow or a score. The voice fields are meaningful only
+// for a spoken answer; a typed answer in a voice session carries a fallback
+// reason instead.
 type MessageEntry struct {
-	PastedChars int `json:"pasted_chars"`
-	TypedChars  int `json:"typed_chars"`
-	DurationMS  int `json:"duration_ms"`
+	PastedChars    int                        `json:"pasted_chars"`
+	TypedChars     int                        `json:"typed_chars"`
+	DurationMS     int                        `json:"duration_ms"`
+	Mode           MessageEntryMode           `json:"mode,omitempty"`
+	FallbackReason MessageEntryFallbackReason `json:"fallback_reason,omitempty"`
+	StartLatencyMS int                        `json:"start_latency_ms,omitempty"`
+	SpeakingMS     int                        `json:"speaking_ms,omitempty"`
+	RerecordCount  int                        `json:"rerecord_count,omitempty"`
+}
+
+type MessageAudioStatus string
+
+const (
+	MessageAudioStatusAvailable MessageAudioStatus = "available"
+	MessageAudioStatusDeleted   MessageAudioStatus = "deleted"
+	MessageAudioStatusNotStored MessageAudioStatus = "not_stored"
+)
+
+// MessageAudio is the recruiter-only recording metadata for a spoken answer.
+type MessageAudio struct {
+	DurationMS int                `json:"duration_ms"`
+	Language   string             `json:"language"`
+	Status     MessageAudioStatus `json:"status"`
 }
 
 type AuthenticityLevel string
@@ -178,6 +221,30 @@ type Authenticity struct {
 	Level      AuthenticityLevel `json:"level"`
 	Reasons    []string          `json:"reasons"`
 	AssessedAt time.Time         `json:"assessed_at"`
+}
+
+// TranscriptWord is one word with its start and end time in seconds, as the
+// speech-to-text provider reports it. Word timings are stored with the upload
+// but never exposed through the API.
+type TranscriptWord struct {
+	Word  string  `json:"word"`
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
+}
+
+// Fluency is the advisory spoken-English assessment shown to the recruiter. The
+// metrics are computed in code from word timings; the model only writes Summary.
+// It is null for a text session, before the run ends, or when the check failed.
+type Fluency struct {
+	WordsPerMinute       float64   `json:"words_per_minute"`
+	PauseRatio           float64   `json:"pause_ratio"`
+	FillerRate           float64   `json:"filler_rate"`
+	TranscriptConfidence float64   `json:"transcript_confidence"`
+	Languages            []string  `json:"languages"`
+	Summary              string    `json:"summary"`
+	SpokenAnswers        int       `json:"spoken_answers"`
+	TypedAnswers         int       `json:"typed_answers"`
+	AssessedAt           time.Time `json:"assessed_at"`
 }
 
 type ScoreEvidence struct {

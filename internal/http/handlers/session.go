@@ -4,9 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -19,10 +24,18 @@ import (
 	"github.com/aangwijaya/talent-scout-server/internal/http/middleware"
 	"github.com/aangwijaya/talent-scout-server/internal/session"
 	"github.com/aangwijaya/talent-scout-server/internal/sse"
+	"github.com/aangwijaya/talent-scout-server/internal/storage"
 	"github.com/aangwijaya/talent-scout-server/internal/store"
+	"github.com/aangwijaya/talent-scout-server/internal/transcribe"
 )
 
-const maxAnswerChars = 2000
+const (
+	maxAnswerChars = 2000
+
+	maxAudioUploadBytes = 1 << 20
+	audioUploadLimit    = 60
+	audioUploadWindow   = 10 * time.Minute
+)
 
 type Sessions struct {
 	cfg            config.Config
@@ -30,6 +43,16 @@ type Sessions struct {
 	manager        *graph.SessionManager
 	bus            *graph.Bus
 	messageLimiter *middleware.RateLimiter
+	audioLimiter   *middleware.RateLimiter
+	audioStorage   storage.Storage
+	transcriber    transcribe.Transcriber
+	models         config.ModelsConfig
+	awaiting       func(sessionID string) bool
+
+	// audioLocks serializes the budget read and the row insert for one session,
+	// so two concurrent uploads cannot both pass the check without counting.
+	audioLocksMu sync.Mutex
+	audioLocks   map[string]*sync.Mutex
 }
 
 func NewSessions(cfg config.Config, st store.Store) *Sessions {
@@ -37,7 +60,21 @@ func NewSessions(cfg config.Config, st store.Store) *Sessions {
 		cfg:            cfg,
 		store:          st,
 		messageLimiter: middleware.NewRateLimiter(cfg.MessageRateLimit(), cfg.MessageRateWindow()),
+		audioLimiter:   middleware.NewRateLimiter(audioUploadLimit, audioUploadWindow),
+		audioLocks:     make(map[string]*sync.Mutex),
 	}
+}
+
+// audioLock returns the per-session mutex guarding the audio budget.
+func (h *Sessions) audioLock(sessionID string) *sync.Mutex {
+	h.audioLocksMu.Lock()
+	defer h.audioLocksMu.Unlock()
+	mu, ok := h.audioLocks[sessionID]
+	if !ok {
+		mu = &sync.Mutex{}
+		h.audioLocks[sessionID] = mu
+	}
+	return mu
 }
 
 // SetChat attaches the live graph manager and event bus. Without them the chat
@@ -46,12 +83,41 @@ func NewSessions(cfg config.Config, st store.Store) *Sessions {
 func (h *Sessions) SetChat(manager *graph.SessionManager, bus *graph.Bus) {
 	h.manager = manager
 	h.bus = bus
+	if manager != nil {
+		h.awaiting = manager.Awaiting
+	}
+}
+
+// SetAudio attaches the private audio bucket, speech-to-text client and model
+// price. Without them the audio endpoint cannot accept recordings.
+func (h *Sessions) SetAudio(audioStorage storage.Storage, transcriber transcribe.Transcriber, models config.ModelsConfig) {
+	h.audioStorage = audioStorage
+	h.transcriber = transcriber
+	h.models = models
+}
+
+// SetAwaiting supplies the live check for "the AI finished replying". The
+// router uses the session manager; tests can supply a deterministic stub.
+func (h *Sessions) SetAwaiting(fn func(sessionID string) bool) {
+	h.awaiting = fn
 }
 
 type currentTopic struct {
 	Position int    `json:"position"`
 	Title    string `json:"title"`
 	Total    int    `json:"total"`
+}
+
+const (
+	voiceMaxAnswerSeconds = 120
+	voiceMaxTotalSeconds  = 1200
+)
+
+type voiceSession struct {
+	MaxAnswerSeconds int   `json:"max_answer_seconds"`
+	MaxTotalSeconds  int   `json:"max_total_seconds"`
+	UsedSeconds      int   `json:"used_seconds"`
+	RecordingConsent *bool `json:"recording_consent"`
 }
 
 type sessionDetail struct {
@@ -66,6 +132,7 @@ type sessionDetail struct {
 	QuestionCount int                  `json:"question_count"`
 	MaxQuestions  int                  `json:"max_questions"`
 	CurrentTopic  *currentTopic        `json:"current_topic"`
+	Voice         *voiceSession        `json:"voice"`
 }
 
 func (h *Sessions) Get(w http.ResponseWriter, r *http.Request) {
@@ -82,13 +149,34 @@ func (h *Sessions) Get(w http.ResponseWriter, r *http.Request) {
 	apierror.JSON(w, http.StatusOK, detail)
 }
 
+type startSessionRequest struct {
+	RecordingConsent *bool `json:"recording_consent"`
+}
+
 func (h *Sessions) Start(w http.ResponseWriter, r *http.Request) {
 	sess, ok := h.resolve(w, r, chi.URLParam(r, "token"))
 	if !ok {
 		return
 	}
 
-	started, err := h.store.StartSession(r.Context(), sess.ID, time.Now().UTC())
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	var req startSessionRequest
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "invalid JSON body", nil)
+		return
+	}
+	var consent *bool
+	if sess.Voice && sess.Status == domain.SessionStatusInvited {
+		if req.RecordingConsent == nil {
+			apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "recording_consent is required for a voice session", map[string]string{"field": "recording_consent"})
+			return
+		}
+		consent = req.RecordingConsent
+	}
+
+	started, err := h.store.StartSessionWithConsent(r.Context(), sess.ID, time.Now().UTC(), consent)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrConflict):
@@ -114,6 +202,202 @@ func (h *Sessions) Start(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	apierror.JSON(w, http.StatusOK, detail)
+}
+
+type audioUploadResponse struct {
+	AudioID    string `json:"audio_id"`
+	Transcript string `json:"transcript"`
+	Language   string `json:"language"`
+	DurationMS int    `json:"duration_ms"`
+	Stored     bool   `json:"stored"`
+}
+
+// UploadAudio transcribes one spoken answer and stores the recording. It does
+// not send the answer; the client sends the returned audio_id with POST
+// /sessions/{token}/messages (S-V4).
+func (h *Sessions) UploadAudio(w http.ResponseWriter, r *http.Request) {
+	sess, ok := h.resolve(w, r, chi.URLParam(r, "token"))
+	if !ok {
+		return
+	}
+	if !sess.Voice || sess.RecordingConsent == nil || !*sess.RecordingConsent {
+		apierror.Write(w, http.StatusConflict, apierror.CodeInvalidState, "the session is not recording answers", nil)
+		return
+	}
+	if !h.requireActive(w, sess) {
+		return
+	}
+	if h.awaiting == nil || !h.awaiting(sess.ID) {
+		apierror.Write(w, http.StatusConflict, apierror.CodeInvalidState, "the assistant is still replying", nil)
+		return
+	}
+	if h.transcriber == nil || h.audioStorage == nil {
+		apierror.Write(w, http.StatusInternalServerError, apierror.CodeInternalError, "audio transcription is unavailable", nil)
+		return
+	}
+	if ok, retryAfter := h.audioLimiter.AllowWithRetry(sess.ID); !ok {
+		apierror.WriteRateLimited(w, retryAfter)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxAudioUploadBytes+64<<10)
+	if err := r.ParseMultipartForm(maxAudioUploadBytes + 64<<10); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			apierror.Write(w, http.StatusRequestEntityTooLarge, apierror.CodeFileTooLarge, "audio exceeds 1 MB", nil)
+			return
+		}
+		apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "invalid multipart body", nil)
+		return
+	}
+	file, header, err := r.FormFile("audio")
+	if err != nil {
+		apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "audio field is required", map[string]string{"field": "audio"})
+		return
+	}
+	defer file.Close()
+
+	audio, err := io.ReadAll(io.LimitReader(file, maxAudioUploadBytes+1))
+	if err != nil {
+		apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "could not read the audio", nil)
+		return
+	}
+	if len(audio) > maxAudioUploadBytes {
+		apierror.Write(w, http.StatusRequestEntityTooLarge, apierror.CodeFileTooLarge, "audio exceeds 1 MB", nil)
+		return
+	}
+	if len(audio) == 0 {
+		apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "audio is empty", map[string]string{"field": "audio"})
+		return
+	}
+	mediaType, _, err := mime.ParseMediaType(header.Header.Get("Content-Type"))
+	if err != nil || !allowedAudioType(mediaType) {
+		apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "audio must be audio/webm, audio/ogg or audio/mp4", map[string]string{"field": "audio"})
+		return
+	}
+
+	result, err := h.transcriber.Transcribe(r.Context(), audio, mediaType)
+	if err != nil {
+		slog.Default().Error("transcription failed", "session_id", sess.ID, "error", err)
+		apierror.Write(w, http.StatusBadGateway, apierror.CodeTranscriptionUnavailable, "transcription is temporarily unavailable", nil)
+		return
+	}
+	transcript := strings.TrimSpace(result.Transcript)
+	if transcript == "" {
+		h.recordRejectedAudio(r.Context(), sess.ID, mediaType, len(audio), result)
+		apierror.Write(w, http.StatusUnprocessableEntity, apierror.CodeNoSpeech, "no speech was detected", nil)
+		return
+	}
+	if result.DurationMS > voiceMaxAnswerSeconds*1000 {
+		h.recordRejectedAudio(r.Context(), sess.ID, mediaType, len(audio), result)
+		apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "the recording is longer than the per-answer limit", map[string]string{"field": "audio"})
+		return
+	}
+
+	audioID := domain.NewID()
+	objectPath := fmt.Sprintf("sessions/%s/%s.%s", sess.ID, audioID, audioObjectExtension(mediaType))
+	upload := store.AudioUpload{
+		ID:          audioID,
+		SessionID:   sess.ID,
+		ObjectPath:  objectPath,
+		ContentType: mediaType,
+		SizeBytes:   len(audio),
+		DurationMS:  result.DurationMS,
+		Transcript:  transcript,
+		Language:    result.Language,
+		Words:       result.Words,
+		Confidence:  result.Confidence,
+		CostUSD:     h.models.TranscriptionCostUSD(result.DurationMS),
+		Counted:     true,
+		UploadedAt:  time.Now().UTC(),
+	}
+
+	// The recording took time to transcribe; serialize the budget read and the
+	// counted insert so two uploads cannot both spend the same remaining audio.
+	lock := h.audioLock(sess.ID)
+	lock.Lock()
+	usage, err := h.store.GetAudioUsage(r.Context(), sess.ID)
+	if err != nil {
+		lock.Unlock()
+		apierror.Write(w, http.StatusInternalServerError, apierror.CodeInternalError, "could not load the audio budget", nil)
+		return
+	}
+	if usage.DurationMS+result.DurationMS > voiceMaxTotalSeconds*1000 {
+		h.recordRejectedAudio(r.Context(), sess.ID, mediaType, len(audio), result)
+		lock.Unlock()
+		apierror.Write(w, http.StatusConflict, apierror.CodeAudioBudgetExceeded, "the session audio budget is exhausted", nil)
+		return
+	}
+	if err := h.store.CreateAudioUpload(r.Context(), upload); err != nil {
+		lock.Unlock()
+		apierror.Write(w, http.StatusInternalServerError, apierror.CodeInternalError, "could not store the audio", nil)
+		return
+	}
+	lock.Unlock()
+
+	stored := true
+	if err := h.audioStorage.Upload(r.Context(), objectPath, audio, mediaType); err != nil {
+		stored = false
+	}
+	if stored {
+		if err := h.store.SetAudioUploadStored(r.Context(), audioID, true); err != nil {
+			slog.Default().Error("mark audio upload stored failed", "session_id", sess.ID, "error", err)
+			stored = false
+		}
+	}
+
+	apierror.JSON(w, http.StatusOK, audioUploadResponse{
+		AudioID:    audioID,
+		Transcript: transcript,
+		Language:   result.Language,
+		DurationMS: result.DurationMS,
+		Stored:     stored,
+	})
+}
+
+// recordRejectedAudio keeps the cost of a transcription the provider billed but
+// the session cannot use. The row has no stored object and Counted=false, so it
+// raises the run's cost without consuming the audio budget.
+func (h *Sessions) recordRejectedAudio(ctx context.Context, sessionID, mediaType string, size int, result transcribe.Result) {
+	id := domain.NewID()
+	upload := store.AudioUpload{
+		ID:          id,
+		SessionID:   sessionID,
+		ObjectPath:  fmt.Sprintf("sessions/%s/rejected-%s.%s", sessionID, id, audioObjectExtension(mediaType)),
+		ContentType: mediaType,
+		SizeBytes:   size,
+		DurationMS:  result.DurationMS,
+		Transcript:  strings.TrimSpace(result.Transcript),
+		Language:    result.Language,
+		Words:       result.Words,
+		Confidence:  result.Confidence,
+		CostUSD:     h.models.TranscriptionCostUSD(result.DurationMS),
+		Counted:     false,
+		UploadedAt:  time.Now().UTC(),
+	}
+	if err := h.store.CreateAudioUpload(ctx, upload); err != nil {
+		slog.Default().Error("store rejected audio upload failed", "session_id", sessionID, "error", err)
+	}
+}
+
+func allowedAudioType(mediaType string) bool {
+	switch mediaType {
+	case "audio/webm", "audio/ogg", "audio/mp4":
+		return true
+	default:
+		return false
+	}
+}
+
+func audioObjectExtension(mediaType string) string {
+	switch mediaType {
+	case "audio/ogg":
+		return "ogg"
+	case "audio/mp4":
+		return "mp4"
+	default:
+		return "webm"
+	}
 }
 
 // resolve looks up the session by token and writes the appropriate lifecycle
@@ -169,6 +453,18 @@ func (h *Sessions) buildDetail(ctx context.Context, sess domain.Session) (sessio
 		QuestionCount: sess.QuestionCount,
 		MaxQuestions:  h.cfg.SessionMaxQuestions,
 	}
+	if sess.Voice {
+		usage, err := h.store.GetAudioUsage(ctx, sess.ID)
+		if err != nil {
+			return sessionDetail{}, err
+		}
+		detail.Voice = &voiceSession{
+			MaxAnswerSeconds: voiceMaxAnswerSeconds,
+			MaxTotalSeconds:  voiceMaxTotalSeconds,
+			UsedSeconds:      (usage.DurationMS + 999) / 1000,
+			RecordingConsent: sess.RecordingConsent,
+		}
+	}
 
 	if sess.Status == domain.SessionStatusActive && sess.StartedAt != nil {
 		deadline := sess.StartedAt.Add(time.Duration(h.cfg.SessionMaxMinutes) * time.Minute)
@@ -208,25 +504,33 @@ func (h *Sessions) Messages(w http.ResponseWriter, r *http.Request) {
 	if messages == nil {
 		messages = []domain.Message{}
 	}
-	// Entry signals are recruiter-only; the applicant's transcript never
-	// carries them.
+	// Entry and audio signals are recruiter-only; the applicant's transcript
+	// never carries them.
 	for i := range messages {
 		messages[i].Entry = nil
+		messages[i].Audio = nil
 	}
 	apierror.JSON(w, http.StatusOK, map[string]any{"items": messages})
 }
 
 type sendMessageRequest struct {
-	Content string            `json:"content"`
+	Content *string           `json:"content"`
+	AudioID *string           `json:"audio_id"`
 	Entry   *sendMessageEntry `json:"entry"`
 }
 
-// sendMessageEntry uses pointers so a present object must carry all three
-// counters; a missing counter is malformed rather than a silent zero.
+// sendMessageEntry uses pointers so a present object must carry the existing
+// counters; a missing counter is malformed rather than a silent zero. The voice
+// fields are optional.
 type sendMessageEntry struct {
-	PastedChars *int64 `json:"pasted_chars"`
-	TypedChars  *int64 `json:"typed_chars"`
-	DurationMS  *int64 `json:"duration_ms"`
+	PastedChars    *int64  `json:"pasted_chars"`
+	TypedChars     *int64  `json:"typed_chars"`
+	DurationMS     *int64  `json:"duration_ms"`
+	Mode           *string `json:"mode"`
+	FallbackReason *string `json:"fallback_reason"`
+	StartLatencyMS *int64  `json:"start_latency_ms"`
+	SpeakingMS     *int64  `json:"speaking_ms"`
+	RerecordCount  *int64  `json:"rerecord_count"`
 }
 
 const maxEntryCounter = 10_000_000
@@ -240,18 +544,55 @@ func (e *sendMessageEntry) validate() (*domain.MessageEntry, map[string]string) 
 		"entry.typed_chars":  e.TypedChars,
 		"entry.duration_ms":  e.DurationMS,
 	} {
-		if value == nil {
-			return nil, map[string]string{"field": field}
-		}
-		if *value < 0 || *value > maxEntryCounter {
+		if value == nil || *value < 0 || *value > maxEntryCounter {
 			return nil, map[string]string{"field": field}
 		}
 	}
-	return &domain.MessageEntry{
+	for field, value := range map[string]*int64{
+		"entry.start_latency_ms": e.StartLatencyMS,
+		"entry.speaking_ms":      e.SpeakingMS,
+		"entry.rerecord_count":   e.RerecordCount,
+	} {
+		if value != nil && (*value < 0 || *value > maxEntryCounter) {
+			return nil, map[string]string{"field": field}
+		}
+	}
+	entry := &domain.MessageEntry{
 		PastedChars: int(*e.PastedChars),
 		TypedChars:  int(*e.TypedChars),
 		DurationMS:  int(*e.DurationMS),
-	}, nil
+	}
+	if e.Mode != nil {
+		mode := domain.MessageEntryMode(*e.Mode)
+		switch mode {
+		case domain.MessageEntryModeTyped, domain.MessageEntryModeSpoken:
+			entry.Mode = mode
+		default:
+			return nil, map[string]string{"field": "entry.mode"}
+		}
+	}
+	if e.FallbackReason != nil {
+		reason := domain.MessageEntryFallbackReason(*e.FallbackReason)
+		switch reason {
+		case domain.MessageEntryFallbackChoseText,
+			domain.MessageEntryFallbackDeclinedRecording,
+			domain.MessageEntryFallbackMicrophoneUnavailable,
+			domain.MessageEntryFallbackTranscriptionFailed:
+			entry.FallbackReason = reason
+		default:
+			return nil, map[string]string{"field": "entry.fallback_reason"}
+		}
+	}
+	if e.StartLatencyMS != nil {
+		entry.StartLatencyMS = int(*e.StartLatencyMS)
+	}
+	if e.SpeakingMS != nil {
+		entry.SpeakingMS = int(*e.SpeakingMS)
+	}
+	if e.RerecordCount != nil {
+		entry.RerecordCount = int(*e.RerecordCount)
+	}
+	return entry, nil
 }
 
 type sendMessageResponse struct {
@@ -260,7 +601,8 @@ type sendMessageResponse struct {
 }
 
 // SendMessage stores one applicant answer and starts the next graph step. The
-// AI reply streams on the session SSE.
+// AI reply streams on the session SSE. A spoken answer is identified by
+// audio_id; its content is the server's stored transcript.
 func (h *Sessions) SendMessage(w http.ResponseWriter, r *http.Request) {
 	sess, ok := h.resolve(w, r, chi.URLParam(r, "token"))
 	if !ok {
@@ -282,15 +624,82 @@ func (h *Sessions) SendMessage(w http.ResponseWriter, r *http.Request) {
 		apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "invalid JSON body", nil)
 		return
 	}
-	content := strings.TrimSpace(req.Content)
-	if n := utf8.RuneCountInString(content); n < 1 || n > maxAnswerChars {
-		apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "content must be 1-2000 characters", map[string]string{"field": "content"})
+	hasContent := req.Content != nil
+	hasAudio := req.AudioID != nil
+	if hasContent == hasAudio {
+		apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "exactly one of content or audio_id is required", nil)
 		return
 	}
 	entry, details := req.Entry.validate()
 	if details != nil {
-		apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "entry must contain non-negative counters up to 10000000", details)
+		apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "entry must contain valid counters and voice fields", details)
 		return
+	}
+
+	var (
+		content       string
+		audioUploadID string
+	)
+	if hasAudio {
+		audioID := strings.TrimSpace(*req.AudioID)
+		if !uuidPattern.MatchString(audioID) {
+			apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "audio_id is not available", map[string]string{"field": "audio_id"})
+			return
+		}
+		if !sess.Voice {
+			apierror.Write(w, http.StatusConflict, apierror.CodeInvalidState, "spoken answers require a voice session", nil)
+			return
+		}
+		if sess.RecordingConsent == nil || !*sess.RecordingConsent {
+			apierror.Write(w, http.StatusConflict, apierror.CodeInvalidState, "recording is not permitted for this session", nil)
+			return
+		}
+		upload, err := h.store.GetAudioUpload(r.Context(), audioID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "audio_id is not available", map[string]string{"field": "audio_id"})
+				return
+			}
+			apierror.Write(w, http.StatusInternalServerError, apierror.CodeInternalError, "could not load the audio upload", nil)
+			return
+		}
+		if upload.SessionID != sess.ID || !upload.Counted || upload.MessageID != nil {
+			apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "audio_id is not available", map[string]string{"field": "audio_id"})
+			return
+		}
+		content = strings.TrimSpace(upload.Transcript)
+		if content == "" {
+			apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "audio_id is not available", map[string]string{"field": "audio_id"})
+			return
+		}
+		if entry == nil {
+			entry = &domain.MessageEntry{}
+		}
+		entry.Mode = domain.MessageEntryModeSpoken
+		audioUploadID = upload.ID
+	} else {
+		content = strings.TrimSpace(*req.Content)
+		if n := utf8.RuneCountInString(content); n < 1 || n > maxAnswerChars {
+			apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "content must be 1-2000 characters", map[string]string{"field": "content"})
+			return
+		}
+		// A typed answer is always typed, whatever the client claimed: a pasted
+		// answer must not hide its paste signals by labelling itself spoken.
+		if entry != nil {
+			entry.Mode = domain.MessageEntryModeTyped
+		}
+		if sess.Voice {
+			if sess.RecordingConsent != nil && !*sess.RecordingConsent {
+				if entry == nil {
+					entry = &domain.MessageEntry{}
+				}
+				entry.Mode = domain.MessageEntryModeTyped
+				entry.FallbackReason = domain.MessageEntryFallbackDeclinedRecording
+			} else if entry == nil || entry.FallbackReason == "" {
+				apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "fallback_reason is required for a typed answer in a voice session", map[string]string{"field": "entry.fallback_reason"})
+				return
+			}
+		}
 	}
 
 	if ok, retryAfter := h.messageLimiter.AllowWithRetry(sess.ID); !ok {
@@ -298,8 +707,20 @@ func (h *Sessions) SendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	message, err := h.manager.SubmitAnswerWithEntry(r.Context(), sess, content, entry)
+	var (
+		message domain.Message
+		err     error
+	)
+	if audioUploadID != "" {
+		message, err = h.manager.SubmitAnswerWithAudio(r.Context(), sess, content, entry, audioUploadID)
+	} else {
+		message, err = h.manager.SubmitAnswerWithEntry(r.Context(), sess, content, entry)
+	}
 	if err != nil {
+		if audioUploadID != "" && (errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrConflict)) {
+			apierror.Write(w, http.StatusBadRequest, apierror.CodeValidationFailed, "audio_id is not available", map[string]string{"field": "audio_id"})
+			return
+		}
 		if errors.Is(err, graph.ErrInvalidState) {
 			apierror.Write(w, http.StatusConflict, apierror.CodeInvalidState, "the assistant is still replying", nil)
 			return
@@ -314,10 +735,11 @@ func (h *Sessions) SendMessage(w http.ResponseWriter, r *http.Request) {
 	apierror.JSON(w, http.StatusAccepted, sendMessageResponse{Message: applicantMessage(message), Awaiting: "assistant"})
 }
 
-// applicantMessage hides the recruiter-only entry signals from an applicant
-// response. The stored message keeps them.
+// applicantMessage hides the recruiter-only entry and audio signals from an
+// applicant response. The stored message keeps them.
 func applicantMessage(message domain.Message) domain.Message {
 	message.Entry = nil
+	message.Audio = nil
 	return message
 }
 

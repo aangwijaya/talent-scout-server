@@ -284,6 +284,9 @@ func assertAuthenticityEventOrder(t *testing.T, events []domain.NodeEvent) {
 		case EventNodeCompleted:
 			name := "node.completed." + derefNodeID(event.NodeID)
 			names = append(names, name)
+		case EventNodeSkipped:
+			name := "node.skipped." + derefNodeID(event.NodeID)
+			names = append(names, name)
 		case EventEdgeTraversed:
 			var payload EdgeTraversed
 			if err := json.Unmarshal(event.Payload, &payload); err != nil {
@@ -305,13 +308,16 @@ func assertAuthenticityEventOrder(t *testing.T, events []domain.NodeEvent) {
 	evidenceToAuth := indexOf("edge.evidence_check-authenticity")
 	authStart := indexOf("node.started.authenticity")
 	authDone := indexOf("node.completed.authenticity")
-	authToGate := indexOf("edge.authenticity-recruiter_gate")
+	authToFluency := indexOf("edge.authenticity-fluency")
+	fluencySkipped := indexOf("node.skipped.fluency")
+	fluencyToGate := indexOf("edge.fluency-recruiter_gate")
 	completed := indexOf("run.completed")
-	if evidenceToAuth < 0 || authStart < 0 || authDone < 0 || authToGate < 0 || completed < 0 {
-		t.Fatalf("missing authenticity events: %v", names)
+	if evidenceToAuth < 0 || authStart < 0 || authDone < 0 || authToFluency < 0 || fluencySkipped < 0 || fluencyToGate < 0 || completed < 0 {
+		t.Fatalf("missing authenticity/fluency events: %v", names)
 	}
-	if !(evidenceToAuth < authStart && authStart < authDone && authDone < authToGate && authToGate < completed) {
-		t.Errorf("authenticity events out of order: %v", names)
+	if !(evidenceToAuth < authStart && authStart < authDone && authDone < authToFluency &&
+		authToFluency < fluencySkipped && fluencySkipped < fluencyToGate && fluencyToGate < completed) {
+		t.Errorf("authenticity/fluency events out of order: %v", names)
 	}
 }
 
@@ -332,5 +338,51 @@ func TestAuthenticityFailureClearsAnEarlierAssessment(t *testing.T) {
 	}
 	if app.Authenticity != nil {
 		t.Errorf("authenticity = %+v, want null: the earlier assessment must be cleared", app.Authenticity)
+	}
+}
+
+// A spoken answer is judged on its speech signals, not paste/typing counters.
+// Typed answers in a voice session also carry their fallback reason.
+func TestAuthenticityPromptUsesSpokenSignalsAndFallbackReasons(t *testing.T) {
+	entries := []*domain.MessageEntry{
+		{
+			Mode: domain.MessageEntryModeSpoken, PastedChars: 777, TypedChars: 0, DurationMS: 1000,
+			SpeakingMS: 17500, StartLatencyMS: 900, RerecordCount: 2,
+		},
+		{
+			Mode: domain.MessageEntryModeTyped, FallbackReason: domain.MessageEntryFallbackChoseText,
+			PastedChars: 0, TypedChars: 80, DurationMS: 4000,
+		},
+		{
+			Mode: domain.MessageEntryModeTyped, FallbackReason: domain.MessageEntryFallbackMicrophoneUnavailable,
+			PastedChars: 10, TypedChars: 60, DurationMS: 3000,
+		},
+	}
+	answers := []string{
+		"I moved the state into a separate store so each page stayed small.",
+		"Props were crossing four layers, so we changed the boundary.",
+		"I optimized rendering by memoizing the list rows.",
+	}
+	scenario := runAuthenticityScenario(t, answers, entries, FakeReplies["authenticity"], nil)
+
+	var input string
+	for _, call := range scenario.client.Calls() {
+		if call.Node == "authenticity" {
+			input = call.Messages[len(call.Messages)-1].Content
+		}
+	}
+	if input == "" {
+		t.Fatal("authenticity node made no LLM call")
+	}
+	for _, want := range []string{
+		"mode: spoken", "speaking_ms: 17500", "start_latency_ms: 900", "rerecord_count: 2",
+		"fallback_reason: chose_text", "fallback_reason: microphone_unavailable",
+	} {
+		if !strings.Contains(input, want) {
+			t.Errorf("authenticity input lacks %q:\n%s", want, input)
+		}
+	}
+	if strings.Contains(input, "pasted_chars: 777") {
+		t.Errorf("authenticity input reports a spoken answer's paste counters:\n%s", input)
 	}
 }

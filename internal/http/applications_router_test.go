@@ -43,12 +43,13 @@ func (m *recordingMailer) SendInvite(_ context.Context, to, name, link string) e
 }
 
 type applicationsFixture struct {
-	store   *store.Memory
-	storage *storage.Fake
-	mailer  *recordingMailer
-	router  http.Handler
-	token   string
-	cfg     config.Config
+	store        *store.Memory
+	storage      *storage.Fake
+	audioStorage *storage.Fake
+	mailer       *recordingMailer
+	router       http.Handler
+	token        string
+	cfg          config.Config
 }
 
 func newApplicationsFixture(t *testing.T, emailMode string) *applicationsFixture {
@@ -79,15 +80,17 @@ func newApplicationsFixture(t *testing.T, emailMode string) *applicationsFixture
 		SessionMaxQuestions: 15,
 	}
 	fakeStorage := storage.NewFake()
+	audioStorage := storage.NewFake()
 	mailer := &recordingMailer{}
-	router := httpapi.NewRouter(cfg, httpapi.Deps{Store: st, Storage: fakeStorage, Mailer: mailer})
+	router := httpapi.NewRouter(cfg, httpapi.Deps{Store: st, Storage: fakeStorage, AudioStorage: audioStorage, Mailer: mailer})
 	return &applicationsFixture{
-		store:   st,
-		storage: fakeStorage,
-		mailer:  mailer,
-		router:  router,
-		token:   login(t, router),
-		cfg:     cfg,
+		store:        st,
+		storage:      fakeStorage,
+		audioStorage: audioStorage,
+		mailer:       mailer,
+		router:       router,
+		token:        login(t, router),
+		cfg:          cfg,
 	}
 }
 
@@ -632,6 +635,58 @@ func TestResendInviteForFailedApplication(t *testing.T) {
 	}
 }
 
+func TestResendInviteSnapshotsSpokenEnglishRequired(t *testing.T) {
+	f := newApplicationsFixture(t, "log")
+	ctx := context.Background()
+
+	job, err := f.store.GetJob(ctx, applicationsJobID)
+	if err != nil {
+		t.Fatalf("get job: %v", err)
+	}
+	job.SpokenEnglishRequired = true
+	if err := f.store.UpdateJob(ctx, job); err != nil {
+		t.Fatalf("set voice job: %v", err)
+	}
+
+	app := f.seedApplication(t, "resend-voice@example.com", domain.ApplicationStatusInvited)
+	f.seedSession(t, app, domain.SessionStatusInvited)
+	resend := func(t *testing.T) domain.Session {
+		t.Helper()
+		rec := f.do(t, http.MethodPost, "/api/v1/applications/"+app.ID+"/resend-invite", "", true)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("resend status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+		}
+		var got struct {
+			SessionID string `json:"session_id"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode resend: %v", err)
+		}
+		sess, err := f.store.GetSession(ctx, got.SessionID)
+		if err != nil {
+			t.Fatalf("get resent session: %v", err)
+		}
+		return sess
+	}
+
+	voice := resend(t)
+	if !voice.Voice {
+		t.Fatal("resent session from a voice job is not a voice session")
+	}
+	if kept, err := f.store.GetSession(ctx, voice.ID); err != nil || !kept.Voice {
+		t.Fatalf("existing resent session = %+v, %v; want voice", kept, err)
+	}
+
+	job.SpokenEnglishRequired = false
+	if err := f.store.UpdateJob(ctx, job); err != nil {
+		t.Fatalf("set text job: %v", err)
+	}
+	text := resend(t)
+	if text.Voice {
+		t.Fatal("resent session after the edit did not take the new text mode")
+	}
+}
+
 func TestResendInviteGmailModeHidesLink(t *testing.T) {
 	f := newApplicationsFixture(t, "gmail")
 
@@ -748,13 +803,28 @@ func TestApplicationDetailReturnsEntryAndAuthenticity(t *testing.T) {
 			t.Fatalf("seed message: %v", err)
 		}
 	}
+	assessedAt := time.Date(2026, 11, 28, 5, 0, 0, 0, time.UTC)
 	auth := domain.Authenticity{
 		Level:      domain.AuthenticityLevelPossible,
 		Reasons:    []string{"1 of 1 answers were pasted in full"},
-		AssessedAt: time.Now().UTC().Truncate(time.Microsecond),
+		AssessedAt: assessedAt,
 	}
 	if err := f.store.SetApplicationAuthenticity(ctx, app.ID, &auth); err != nil {
 		t.Fatalf("SetApplicationAuthenticity: %v", err)
+	}
+	fluency := domain.Fluency{
+		WordsPerMinute:       132.4,
+		PauseRatio:           0.18,
+		FillerRate:           0.03,
+		TranscriptConfidence: 0.94,
+		Languages:            []string{"en"},
+		Summary:              "Steady pace with a few short pauses.",
+		SpokenAnswers:        1,
+		TypedAnswers:         0,
+		AssessedAt:           assessedAt,
+	}
+	if err := f.store.SetApplicationFluency(ctx, app.ID, &fluency); err != nil {
+		t.Fatalf("SetApplicationFluency: %v", err)
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/applications/"+app.ID, nil)
@@ -772,6 +842,17 @@ func TestApplicationDetailReturnsEntryAndAuthenticity(t *testing.T) {
 			Reasons    []string  `json:"reasons"`
 			AssessedAt time.Time `json:"assessed_at"`
 		} `json:"authenticity"`
+		Fluency *struct {
+			WordsPerMinute       float64   `json:"words_per_minute"`
+			PauseRatio           float64   `json:"pause_ratio"`
+			FillerRate           float64   `json:"filler_rate"`
+			TranscriptConfidence float64   `json:"transcript_confidence"`
+			Languages            []string  `json:"languages"`
+			Summary              string    `json:"summary"`
+			SpokenAnswers        int       `json:"spoken_answers"`
+			TypedAnswers         int       `json:"typed_answers"`
+			AssessedAt           time.Time `json:"assessed_at"`
+		} `json:"fluency"`
 		Messages []struct {
 			Role  string `json:"role"`
 			Entry *struct {
@@ -786,6 +867,10 @@ func TestApplicationDetailReturnsEntryAndAuthenticity(t *testing.T) {
 	}
 	if got.Authenticity == nil || got.Authenticity.Level != "possible" || len(got.Authenticity.Reasons) != 1 {
 		t.Fatalf("authenticity = %+v, want possible with its reason", got.Authenticity)
+	}
+	if got.Fluency == nil || got.Fluency.WordsPerMinute != 132.4 || got.Fluency.SpokenAnswers != 1 ||
+		len(got.Fluency.Languages) != 1 || got.Fluency.Languages[0] != "en" || got.Fluency.AssessedAt.IsZero() {
+		t.Fatalf("fluency = %+v, want the stored assessment", got.Fluency)
 	}
 	var applicantEntry, assistantEntry bool
 	for _, message := range got.Messages {
@@ -804,5 +889,104 @@ func TestApplicationDetailReturnsEntryAndAuthenticity(t *testing.T) {
 	}
 	if !applicantEntry || !assistantEntry {
 		t.Errorf("messages = %+v, want both roles", got.Messages)
+	}
+}
+
+// The recruiter's application detail carries the recording metadata for spoken
+// answers: available, deleted after retention, or not_stored when storage failed.
+// Typed and interviewer messages carry a null audio. The applicant's own
+// transcript carries neither entry nor audio.
+func TestApplicationDetailReturnsAudioStatusPerMessage(t *testing.T) {
+	f := newApplicationsFixture(t, "log")
+	validator := conformance.New(t)
+	ctx := context.Background()
+
+	app := f.seedApplication(t, "audio-status@example.com", domain.ApplicationStatusReview)
+	sess, raw := f.seedSession(t, app, domain.SessionStatusActive)
+
+	assistant := domain.Message{ID: domain.NewID(), SessionID: sess.ID, Role: domain.MessageRoleAssistant, Kind: domain.MessageKindQuestion, Content: "How did you record?"}
+	available := domain.Message{ID: domain.NewID(), SessionID: sess.ID, Role: domain.MessageRoleApplicant, Kind: domain.MessageKindAnswer, Content: "available answer",
+		Entry: &domain.MessageEntry{Mode: domain.MessageEntryModeSpoken, SpeakingMS: 17500}}
+	deleted := domain.Message{ID: domain.NewID(), SessionID: sess.ID, Role: domain.MessageRoleApplicant, Kind: domain.MessageKindAnswer, Content: "deleted answer",
+		Entry: &domain.MessageEntry{Mode: domain.MessageEntryModeSpoken, SpeakingMS: 12000}}
+	notStored := domain.Message{ID: domain.NewID(), SessionID: sess.ID, Role: domain.MessageRoleApplicant, Kind: domain.MessageKindAnswer, Content: "not stored answer",
+		Entry: &domain.MessageEntry{Mode: domain.MessageEntryModeSpoken, SpeakingMS: 9000}}
+	typed := domain.Message{ID: domain.NewID(), SessionID: sess.ID, Role: domain.MessageRoleApplicant, Kind: domain.MessageKindAnswer, Content: "typed answer",
+		Entry: &domain.MessageEntry{Mode: domain.MessageEntryModeTyped, FallbackReason: domain.MessageEntryFallbackChoseText}}
+	for _, message := range []domain.Message{assistant, available, deleted, notStored, typed} {
+		if err := f.store.CreateMessage(ctx, message); err != nil {
+			t.Fatalf("CreateMessage: %v", err)
+		}
+	}
+
+	deletedAt := time.Now().UTC().Add(-time.Hour)
+	uploads := []store.AudioUpload{
+		{ID: domain.NewID(), SessionID: sess.ID, ObjectPath: "a.webm", ContentType: "audio/webm", DurationMS: 18000, Transcript: available.Content, Language: "en", Stored: true, Counted: true, MessageID: &available.ID},
+		{ID: domain.NewID(), SessionID: sess.ID, ObjectPath: "b.webm", ContentType: "audio/webm", DurationMS: 12000, Transcript: deleted.Content, Language: "en", Stored: true, Counted: true, MessageID: &deleted.ID, DeletedAt: &deletedAt},
+		{ID: domain.NewID(), SessionID: sess.ID, ObjectPath: "c.webm", ContentType: "audio/webm", DurationMS: 9000, Transcript: notStored.Content, Language: "en", Stored: false, Counted: true, MessageID: &notStored.ID},
+	}
+	for _, upload := range uploads {
+		if err := f.store.CreateAudioUpload(ctx, upload); err != nil {
+			t.Fatalf("CreateAudioUpload: %v", err)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/applications/"+app.ID, nil)
+	req.Header.Set("Authorization", "Bearer "+f.token)
+	rec := httptest.NewRecorder()
+	f.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	validator.ValidateResponse(t, req, rec.Result())
+
+	var got struct {
+		Messages []struct {
+			ID    string `json:"id"`
+			Role  string `json:"role"`
+			Audio *struct {
+				DurationMS int    `json:"duration_ms"`
+				Language   string `json:"language"`
+				Status     string `json:"status"`
+			} `json:"audio"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	want := map[string]string{
+		available.ID: "available",
+		deleted.ID:   "deleted",
+		notStored.ID: "not_stored",
+	}
+	for _, message := range got.Messages {
+		status, spoken := want[message.ID]
+		switch {
+		case spoken:
+			if message.Audio == nil {
+				t.Errorf("message %s audio = null, want %s", message.ID, status)
+				continue
+			}
+			if message.Audio.Status != status || message.Audio.Language != "en" {
+				t.Errorf("message %s audio = %+v, want status %s and language en", message.ID, message.Audio, status)
+			}
+		default:
+			if message.Audio != nil {
+				t.Errorf("message %s (%s) audio = %+v, want null", message.ID, message.Role, message.Audio)
+			}
+		}
+	}
+
+	// The applicant's transcript never exposes the recruiter-only entry or audio.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/sessions/"+raw+"/messages", nil)
+	rec = httptest.NewRecorder()
+	f.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("session messages status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	for _, field := range []string{`"entry"`, `"audio"`} {
+		if strings.Contains(rec.Body.String(), field) {
+			t.Errorf("applicant transcript exposes %s:\n%s", field, rec.Body.String())
+		}
 	}
 }

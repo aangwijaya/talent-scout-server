@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,14 +30,15 @@ const (
 )
 
 type Applications struct {
-	cfg     config.Config
-	store   store.Store
-	storage storage.Storage
-	mailer  email.Mailer
+	cfg          config.Config
+	store        store.Store
+	storage      storage.Storage
+	audioStorage storage.Storage
+	mailer       email.Mailer
 }
 
-func NewApplications(cfg config.Config, st store.Store, s storage.Storage, m email.Mailer) *Applications {
-	return &Applications{cfg: cfg, store: st, storage: s, mailer: m}
+func NewApplications(cfg config.Config, st store.Store, s storage.Storage, audioStorage storage.Storage, m email.Mailer) *Applications {
+	return &Applications{cfg: cfg, store: st, storage: s, audioStorage: audioStorage, mailer: m}
 }
 
 type applicationSummary struct {
@@ -94,6 +96,7 @@ type applicationDetail struct {
 	Messages     []recruiterMessage   `json:"messages"`
 	Scores       []domain.Score       `json:"scores"`
 	Authenticity *domain.Authenticity `json:"authenticity"`
+	Fluency      *domain.Fluency      `json:"fluency"`
 }
 
 // recruiterMessage is the recruiter's Message view: the applicant entry signals
@@ -106,6 +109,7 @@ type recruiterMessage struct {
 	Kind      domain.MessageKind   `json:"kind"`
 	Content   string               `json:"content"`
 	Entry     *domain.MessageEntry `json:"entry"`
+	Audio     *domain.MessageAudio `json:"audio"`
 	CreatedAt time.Time            `json:"created_at"`
 }
 
@@ -120,10 +124,41 @@ func recruiterMessages(messages []domain.Message) []recruiterMessage {
 			Kind:      message.Kind,
 			Content:   message.Content,
 			Entry:     message.Entry,
+			Audio:     message.Audio,
 			CreatedAt: message.CreatedAt,
 		})
 	}
 	return out
+}
+
+// attachMessageAudio maps a session's recordings onto the answers they are
+// attached to. A recording that retention deleted is distinct from one whose
+// storage upload failed.
+func attachMessageAudio(messages []domain.Message, uploads []store.AudioUpload) {
+	byMessage := make(map[string]store.AudioUpload, len(uploads))
+	for _, upload := range uploads {
+		if upload.MessageID != nil {
+			byMessage[*upload.MessageID] = upload
+		}
+	}
+	for i := range messages {
+		upload, ok := byMessage[messages[i].ID]
+		if !ok {
+			continue
+		}
+		status := domain.MessageAudioStatusAvailable
+		switch {
+		case upload.DeletedAt != nil:
+			status = domain.MessageAudioStatusDeleted
+		case !upload.Stored:
+			status = domain.MessageAudioStatusNotStored
+		}
+		messages[i].Audio = &domain.MessageAudio{
+			DurationMS: upload.DurationMS,
+			Language:   upload.Language,
+			Status:     status,
+		}
+	}
 }
 
 type decisionRequest struct {
@@ -217,6 +252,7 @@ func (h *Applications) Get(w http.ResponseWriter, r *http.Request) {
 		Messages:     []recruiterMessage{},
 		Scores:       []domain.Score{},
 		Authenticity: app.Authenticity,
+		Fluency:      app.Fluency,
 	}
 
 	scores, err := h.store.ListScoresByApplication(ctx, app.ID)
@@ -255,11 +291,22 @@ func (h *Applications) Get(w http.ResponseWriter, r *http.Request) {
 			apierror.Write(w, http.StatusInternalServerError, apierror.CodeInternalError, "could not load transcript", nil)
 			return
 		}
+		uploads, err := h.store.ListAudioUploadsBySession(ctx, sess.ID)
+		if err != nil {
+			apierror.Write(w, http.StatusInternalServerError, apierror.CodeInternalError, "could not load message audio", nil)
+			return
+		}
+		attachMessageAudio(messages, uploads)
 		detail.Messages = recruiterMessages(messages)
 		run, err := h.store.GetGraphRunBySession(ctx, sess.ID)
 		switch {
 		case err == nil:
-			detail.GraphRun = &graphRunSummary{ID: run.ID, Status: run.Status, CostUSD: run.CostUSD}
+			usage, usageErr := h.store.GetAudioUsage(ctx, sess.ID)
+			if usageErr != nil {
+				apierror.Write(w, http.StatusInternalServerError, apierror.CodeInternalError, "could not load audio cost", nil)
+				return
+			}
+			detail.GraphRun = &graphRunSummary{ID: run.ID, Status: run.Status, CostUSD: run.CostUSD + usage.CostUSD}
 		case !errors.Is(err, store.ErrNotFound):
 			apierror.Write(w, http.StatusInternalServerError, apierror.CodeInternalError, "could not load graph run", nil)
 			return
@@ -310,6 +357,89 @@ func (h *Applications) DownloadCV(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="`+app.ID+`.pdf"`)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
+}
+
+// DownloadMessageAudio streams a spoken answer from the private audio bucket.
+// The stored upload is the source of truth: a message without an attached
+// recording is not a spoken answer, and a recording retention removed or the
+// upload never stored is gone rather than missing.
+func (h *Applications) DownloadMessageAudio(w http.ResponseWriter, r *http.Request) {
+	app, ok := h.getApplication(w, r)
+	if !ok {
+		return
+	}
+	messageID := chi.URLParam(r, "messageId")
+	if !uuidPattern.MatchString(messageID) {
+		apierror.Write(w, http.StatusNotFound, apierror.CodeNotFound, "message not found", nil)
+		return
+	}
+
+	message, err := h.store.GetMessage(r.Context(), messageID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			apierror.Write(w, http.StatusNotFound, apierror.CodeNotFound, "message not found", nil)
+			return
+		}
+		apierror.Write(w, http.StatusInternalServerError, apierror.CodeInternalError, "could not load message", nil)
+		return
+	}
+	if message.Role != domain.MessageRoleApplicant {
+		apierror.Write(w, http.StatusNotFound, apierror.CodeNotFound, "message is not a spoken answer", nil)
+		return
+	}
+	sess, err := h.store.GetSession(r.Context(), message.SessionID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			apierror.Write(w, http.StatusNotFound, apierror.CodeNotFound, "message not found", nil)
+			return
+		}
+		apierror.Write(w, http.StatusInternalServerError, apierror.CodeInternalError, "could not load session", nil)
+		return
+	}
+	if sess.ApplicationID != app.ID {
+		apierror.Write(w, http.StatusNotFound, apierror.CodeNotFound, "message not found", nil)
+		return
+	}
+
+	uploads, err := h.store.ListAudioUploadsBySession(r.Context(), sess.ID)
+	if err != nil {
+		apierror.Write(w, http.StatusInternalServerError, apierror.CodeInternalError, "could not load the recording", nil)
+		return
+	}
+	var upload *store.AudioUpload
+	for i := range uploads {
+		if uploads[i].MessageID != nil && *uploads[i].MessageID == messageID {
+			upload = &uploads[i]
+			break
+		}
+	}
+	if upload == nil {
+		apierror.Write(w, http.StatusNotFound, apierror.CodeNotFound, "message is not a spoken answer", nil)
+		return
+	}
+	if upload.DeletedAt != nil || !upload.Stored {
+		apierror.Write(w, http.StatusGone, apierror.CodeRecordingDeleted, "recording is no longer available", nil)
+		return
+	}
+	if h.audioStorage == nil {
+		apierror.Write(w, http.StatusInternalServerError, apierror.CodeInternalError, "storage is unavailable", nil)
+		return
+	}
+
+	data, err := h.audioStorage.Download(r.Context(), upload.ObjectPath)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			slog.Default().Warn("audio object missing for an available upload", "message_id", messageID)
+			apierror.Write(w, http.StatusGone, apierror.CodeRecordingDeleted, "recording is no longer available", nil)
+			return
+		}
+		apierror.Write(w, http.StatusInternalServerError, apierror.CodeInternalError, "could not load the recording", nil)
+		return
+	}
+
+	w.Header().Set("Content-Type", upload.ContentType)
+	w.Header().Set("Cache-Control", "private, no-store")
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
 }
 
 func (h *Applications) Decide(w http.ResponseWriter, r *http.Request) {
@@ -395,6 +525,11 @@ func (h *Applications) ResendInvite(w http.ResponseWriter, r *http.Request) {
 		apierror.Write(w, http.StatusConflict, apierror.CodeInvalidState, "application has no invite to resend", nil)
 		return
 	}
+	job, err := h.store.GetJob(r.Context(), app.JobID)
+	if err != nil {
+		apierror.Write(w, http.StatusInternalServerError, apierror.CodeInternalError, "could not load job", nil)
+		return
+	}
 
 	token, tokenHash, err := session.NewToken()
 	if err != nil {
@@ -407,6 +542,7 @@ func (h *Applications) ResendInvite(w http.ResponseWriter, r *http.Request) {
 		TokenHash:     tokenHash,
 		Status:        domain.SessionStatusInvited,
 		ExpiresAt:     now.Add(time.Duration(h.cfg.SessionTTLHours) * time.Hour),
+		Voice:         job.SpokenEnglishRequired,
 	}
 	if err := h.store.ResendInvite(r.Context(), revokeID, next); err != nil {
 		switch {

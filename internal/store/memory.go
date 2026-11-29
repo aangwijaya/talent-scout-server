@@ -16,6 +16,7 @@ type Memory struct {
 	sessions     map[string]domain.Session
 	topics       map[string]domain.Topic
 	messages     map[string]domain.Message
+	audioUploads map[string]AudioUpload
 	scores       map[string]domain.Score
 	graphRuns    map[string]domain.GraphRun
 	nodeEvents   map[string]domain.NodeEvent
@@ -29,6 +30,7 @@ func NewMemory() *Memory {
 		sessions:     make(map[string]domain.Session),
 		topics:       make(map[string]domain.Topic),
 		messages:     make(map[string]domain.Message),
+		audioUploads: make(map[string]AudioUpload),
 		scores:       make(map[string]domain.Score),
 		graphRuns:    make(map[string]domain.GraphRun),
 		nodeEvents:   make(map[string]domain.NodeEvent),
@@ -105,6 +107,7 @@ func (m *Memory) updateJobLocked(job domain.Job) error {
 	existing.Description = job.Description
 	existing.Rubric = append([]domain.RubricCriterion(nil), job.Rubric...)
 	existing.Status = job.Status
+	existing.SpokenEnglishRequired = job.SpokenEnglishRequired
 	existing.UpdatedAt = job.UpdatedAt
 	if existing.UpdatedAt.IsZero() {
 		existing.UpdatedAt = time.Now().UTC()
@@ -308,6 +311,19 @@ func (m *Memory) SetApplicationAuthenticity(_ context.Context, id string, authen
 	return nil
 }
 
+func (m *Memory) SetApplicationFluency(_ context.Context, id string, fluency *domain.Fluency) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	app, ok := m.applications[id]
+	if !ok {
+		return ErrNotFound
+	}
+	app.Fluency = cloneFluency(fluency)
+	m.applications[id] = app
+	return nil
+}
+
 func (m *Memory) CreateSession(_ context.Context, session domain.Session) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -407,7 +423,11 @@ func (m *Memory) UpdateSession(_ context.Context, session domain.Session) error 
 	return nil
 }
 
-func (m *Memory) StartSession(_ context.Context, id string, startedAt time.Time) (domain.Session, error) {
+func (m *Memory) StartSession(ctx context.Context, id string, startedAt time.Time) (domain.Session, error) {
+	return m.StartSessionWithConsent(ctx, id, startedAt, nil)
+}
+
+func (m *Memory) StartSessionWithConsent(_ context.Context, id string, startedAt time.Time, consent *bool) (domain.Session, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -427,6 +447,10 @@ func (m *Memory) StartSession(_ context.Context, id string, startedAt time.Time)
 	}
 	session.Status = domain.SessionStatusActive
 	session.StartedAt = &startedAt
+	if consent != nil {
+		value := *consent
+		session.RecordingConsent = &value
+	}
 	app.Status = domain.ApplicationStatusInSession
 	m.sessions[id] = session
 	m.applications[app.ID] = app
@@ -619,6 +643,42 @@ func (m *Memory) CreateMessage(_ context.Context, message domain.Message) error 
 	return nil
 }
 
+// CreateMessageWithAudioUpload inserts a spoken answer and attaches its upload
+// under one lock, so two sends of one upload cannot both succeed.
+func (m *Memory) CreateMessageWithAudioUpload(_ context.Context, message domain.Message, audioUploadID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if _, ok := m.messages[message.ID]; ok {
+		return ErrConflict
+	}
+	upload, ok := m.audioUploads[audioUploadID]
+	if !ok || upload.SessionID != message.SessionID || !upload.Counted {
+		return ErrNotFound
+	}
+	if upload.MessageID != nil {
+		return ErrConflict
+	}
+	if message.CreatedAt.IsZero() {
+		message.CreatedAt = time.Now().UTC()
+	}
+	m.messages[message.ID] = cloneMessage(message)
+	upload.MessageID = &message.ID
+	m.audioUploads[audioUploadID] = upload
+	return nil
+}
+
+func (m *Memory) GetMessage(_ context.Context, id string) (domain.Message, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	message, ok := m.messages[id]
+	if !ok {
+		return domain.Message{}, ErrNotFound
+	}
+	return cloneMessage(message), nil
+}
+
 func (m *Memory) ListMessagesBySession(_ context.Context, sessionID string, includeSystem bool) ([]domain.Message, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -640,6 +700,141 @@ func (m *Memory) ListMessagesBySession(_ context.Context, sessionID string, incl
 		return messages[i].CreatedAt.Before(messages[j].CreatedAt)
 	})
 	return messages, nil
+}
+
+func (m *Memory) CreateAudioUpload(_ context.Context, upload AudioUpload) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if upload.ID == "" {
+		upload.ID = domain.NewID()
+	}
+	if _, ok := m.audioUploads[upload.ID]; ok {
+		return ErrConflict
+	}
+	if upload.UploadedAt.IsZero() {
+		upload.UploadedAt = time.Now().UTC()
+	}
+	m.audioUploads[upload.ID] = cloneAudioUpload(upload)
+	return nil
+}
+
+func (m *Memory) GetAudioUpload(_ context.Context, id string) (AudioUpload, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	upload, ok := m.audioUploads[id]
+	if !ok {
+		return AudioUpload{}, ErrNotFound
+	}
+	return cloneAudioUpload(upload), nil
+}
+
+func (m *Memory) GetAudioUsage(_ context.Context, sessionID string) (AudioUsage, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var usage AudioUsage
+	for _, upload := range m.audioUploads {
+		if upload.SessionID != sessionID {
+			continue
+		}
+		if upload.Counted {
+			usage.DurationMS += upload.DurationMS
+		}
+		usage.CostUSD += upload.CostUSD
+	}
+	return usage, nil
+}
+
+func (m *Memory) AttachAudioUpload(_ context.Context, id, messageID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	upload, ok := m.audioUploads[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if upload.MessageID != nil {
+		return ErrConflict
+	}
+	upload.MessageID = &messageID
+	m.audioUploads[id] = upload
+	return nil
+}
+
+func (m *Memory) SetAudioUploadStored(_ context.Context, id string, stored bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	upload, ok := m.audioUploads[id]
+	if !ok {
+		return ErrNotFound
+	}
+	upload.Stored = stored
+	m.audioUploads[id] = upload
+	return nil
+}
+
+func (m *Memory) ListAudioUploadsBySession(_ context.Context, sessionID string) ([]AudioUpload, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	uploads := make([]AudioUpload, 0)
+	for _, upload := range m.audioUploads {
+		if upload.SessionID == sessionID {
+			uploads = append(uploads, cloneAudioUpload(upload))
+		}
+	}
+	sort.Slice(uploads, func(i, j int) bool {
+		if uploads[i].UploadedAt.Equal(uploads[j].UploadedAt) {
+			return uploads[i].ID < uploads[j].ID
+		}
+		return uploads[i].UploadedAt.Before(uploads[j].UploadedAt)
+	})
+	return uploads, nil
+}
+
+func (m *Memory) ListAudioUploadsDue(_ context.Context, sentBefore, unsentBefore time.Time) ([]AudioUpload, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	uploads := make([]AudioUpload, 0)
+	for _, upload := range m.audioUploads {
+		if upload.DeletedAt != nil {
+			continue
+		}
+		cutoff := unsentBefore
+		if upload.MessageID != nil {
+			cutoff = sentBefore
+		}
+		if !upload.UploadedAt.After(cutoff) {
+			uploads = append(uploads, cloneAudioUpload(upload))
+		}
+	}
+	sort.Slice(uploads, func(i, j int) bool {
+		if uploads[i].UploadedAt.Equal(uploads[j].UploadedAt) {
+			return uploads[i].ID < uploads[j].ID
+		}
+		return uploads[i].UploadedAt.Before(uploads[j].UploadedAt)
+	})
+	return uploads, nil
+}
+
+func (m *Memory) MarkAudioUploadDeleted(_ context.Context, id string, deletedAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	upload, ok := m.audioUploads[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if upload.DeletedAt != nil {
+		return nil
+	}
+	upload.DeletedAt = &deletedAt
+	m.audioUploads[id] = upload
+	return nil
 }
 
 func (m *Memory) UpsertScores(_ context.Context, scores []domain.Score) error {
@@ -824,7 +1019,17 @@ func cloneTopic(topic domain.Topic) domain.Topic {
 
 func cloneApplication(app domain.Application) domain.Application {
 	app.Authenticity = cloneAuthenticity(app.Authenticity)
+	app.Fluency = cloneFluency(app.Fluency)
 	return app
+}
+
+func cloneFluency(fluency *domain.Fluency) *domain.Fluency {
+	if fluency == nil {
+		return nil
+	}
+	clone := *fluency
+	clone.Languages = append([]string(nil), fluency.Languages...)
+	return &clone
 }
 
 func cloneAuthenticity(auth *domain.Authenticity) *domain.Authenticity {
@@ -842,6 +1047,19 @@ func cloneMessage(message domain.Message) domain.Message {
 		message.Entry = &entry
 	}
 	return message
+}
+
+func cloneAudioUpload(upload AudioUpload) AudioUpload {
+	upload.Words = append([]domain.TranscriptWord(nil), upload.Words...)
+	if upload.MessageID != nil {
+		messageID := *upload.MessageID
+		upload.MessageID = &messageID
+	}
+	if upload.DeletedAt != nil {
+		deletedAt := *upload.DeletedAt
+		upload.DeletedAt = &deletedAt
+	}
+	return upload
 }
 
 func cloneScore(score domain.Score) domain.Score {

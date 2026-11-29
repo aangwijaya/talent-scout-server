@@ -397,6 +397,14 @@ func TestPostgresStore(t *testing.T) {
 		t.Fatalf("stored entry = %+v, want %+v", messages[0].Entry, message.Entry)
 	}
 
+	// Recruiter playback looks the message up by id (S-V6); a wrong column would 404 every recording.
+	if got, err := s.GetMessage(ctx, message.ID); err != nil || got.ID != message.ID || got.SessionID != session.ID {
+		t.Fatalf("GetMessage = %+v, %v; want message %s", got, err, message.ID)
+	}
+	if _, err := s.GetMessage(ctx, domain.NewID()); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetMessage unknown = %v, want ErrNotFound", err)
+	}
+
 	testPostgresAudioUploads(ctx, t, s, session.ID, message.ID)
 
 	assessedAt := time.Now().UTC().Truncate(time.Microsecond)

@@ -286,39 +286,8 @@ func TestPlannerRetryThenSuccess(t *testing.T) {
 	}
 }
 
-func TestInterviewerTruncatedStillCompletes(t *testing.T) {
-	st, sess := seedGraphSession(t)
-	client := &stubClient{stream: func(req llm.Request, onDelta func(string) error) (llm.Response, error) {
-		if req.Node == "interviewer" {
-			text := "What did you measure before and after?"
-			if err := onDelta(text); err != nil {
-				return llm.Response{}, err
-			}
-			return llm.Response{Content: text}, llm.ErrTruncated
-		}
-		return llm.Response{Content: FakeReplies[req.Node]}, nil
-	}}
-	manager, _ := newTestManager(t, st, client)
-	if err := manager.Start(context.Background(), sess); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	waitIdle(t, manager, sess.ID)
-
-	messages, _ := st.ListMessagesBySession(context.Background(), sess.ID, false)
-	if len(messages) != 1 || messages[0].Content != "What did you measure before and after?" {
-		t.Fatalf("messages = %+v, want the received text", messages)
-	}
-	types := graphEventTypes(sessionEvents(t, st, sess.ID))
-	var completed, failed bool
-	for _, typ := range types {
-		completed = completed || typ == EventNodeCompleted
-		failed = failed || typ == EventNodeFailed
-	}
-	if !completed || failed {
-		t.Errorf("events = %v, want a completed interviewer and no node.failed", types)
-	}
-}
-
+// A reply that runs past the word budget fails the reply check, so the
+// interviewer retries once and then falls back instead of showing 120 words.
 func TestInterviewerStopsAtWordLimit(t *testing.T) {
 	st, sess := seedGraphSession(t)
 	words := make([]string, 0, 140)
@@ -345,12 +314,15 @@ func TestInterviewerStopsAtWordLimit(t *testing.T) {
 	if len(messages) != 1 {
 		t.Fatalf("messages = %d, want 1", len(messages))
 	}
-	if got := len(strings.Fields(messages[0].Content)); got != maxInterviewerWords {
-		t.Errorf("stored words = %d, want %d", got, maxInterviewerWords)
+	if strings.Contains(messages[0].Content, "word word word") {
+		t.Errorf("stored message is the over-long reply: %q", messages[0].Content)
+	}
+	if got := len(strings.Fields(messages[0].Content)); got > maxInterviewerReplyWords {
+		t.Errorf("stored words = %d, want <= %d", got, maxInterviewerReplyWords)
 	}
 }
 
-func TestInterviewerEmptyFails(t *testing.T) {
+func TestInterviewerEmptyReplyFallsBack(t *testing.T) {
 	st, sess := seedGraphSession(t)
 	client := &stubClient{stream: func(req llm.Request, onDelta func(string) error) (llm.Response, error) {
 		if req.Node == "interviewer" {
@@ -372,11 +344,15 @@ func TestInterviewerEmptyFails(t *testing.T) {
 		}
 	}
 	if !sawFailed {
-		t.Errorf("events = %v, want node.failed for an empty reply", types)
+		t.Errorf("events = %v, want node.failed for the empty first attempt", types)
+	}
+	messages, _ := st.ListMessagesBySession(context.Background(), sess.ID, false)
+	if len(messages) != 1 || messages[0].Content != "Walk me through a frontend performance problem you solved and how you measured it." {
+		t.Fatalf("messages = %+v, want the planned fallback question", messages)
 	}
 	fresh, _ := st.GetSession(context.Background(), sess.ID)
-	if fresh.Status != domain.SessionStatusCompleted || fresh.FinishReason == nil || *fresh.FinishReason != domain.FinishReasonFailed {
-		t.Errorf("session = %+v, want completed/failed", fresh)
+	if fresh.Status != domain.SessionStatusActive {
+		t.Errorf("session = %+v, want active with a fallback question", fresh)
 	}
 }
 

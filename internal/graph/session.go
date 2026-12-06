@@ -407,7 +407,7 @@ func (m *SessionManager) startRun(ctx context.Context, sess domain.Session, st *
 // applicant a retry, anything else (including an exhausted plan_check budget)
 // ends the run.
 func (m *SessionManager) plannerFailed(ctx context.Context, sess domain.Session, st *liveSession, progress plannerProgress, err error, alreadyRetried bool) {
-	if errors.Is(err, llm.ErrUnavailable) {
+	if errors.Is(err, llm.ErrUnavailable) || errors.Is(err, llm.ErrTruncated) {
 		m.handlePlannerError(ctx, sess, st, progress, err, alreadyRetried)
 		return
 	}
@@ -582,7 +582,7 @@ func (m *SessionManager) launchInterviewer(ctx context.Context, sess domain.Sess
 func (m *SessionManager) handlePlannerError(ctx context.Context, sess domain.Session, st *liveSession, progress plannerProgress, err error, alreadyRetried bool) {
 	m.logger.Error("planner step failed", "session_id", sess.ID, "attempt", progress.nextAttempt-1, "error", err)
 	m.mu.Lock()
-	canRetry := errors.Is(err, llm.ErrUnavailable) && !alreadyRetried && !st.done
+	canRetry := (errors.Is(err, llm.ErrUnavailable) || errors.Is(err, llm.ErrTruncated)) && !alreadyRetried && !st.done
 	if canRetry {
 		nextAttempt := progress.nextAttempt
 		maxAttempts := nextAttempt + m.models.MaxRetries()
@@ -621,8 +621,7 @@ func (m *SessionManager) runInterviewer(ctx context.Context, sess domain.Session
 	st.executed["interviewer"] = true
 	inputSummary := topic.Title + " (" + string(kind) + ")"
 	messageID := domain.NewID()
-	limiter := newWordLimiter(maxInterviewerWords)
-	res, err := st.runner.streamInterviewer(ctx, attempt, interviewerMessages(topic, transcript, kind, feedback), inputSummary, messageID, limiter)
+	res, err := st.runner.streamInterviewer(ctx, attempt, interviewerMessages(topic, transcript, kind, feedback), inputSummary, messageID, interviewerFallback(topic))
 	if err != nil {
 		m.handleInterviewerError(ctx, sess, st, topic, kind, feedback, res.Attempt, err, false)
 		return
@@ -646,7 +645,7 @@ func (m *SessionManager) runInterviewer(ctx context.Context, sess domain.Session
 		m.failRun(ctx, sess, st, "message_event_failed")
 		return
 	}
-	if err := st.runner.emitNodeCompleted(ctx, "interviewer", res.Attempt, &res.Model, summarize(res.Text, 80), res.Usage.PromptTokens, res.Usage.CompletionTokens, time.Since(res.StartedAt)); err != nil {
+	if err := st.runner.emitNodeCompleted(ctx, "interviewer", res.Attempt, &res.Model, interviewerSummary(res), res.Usage.PromptTokens, res.Usage.CompletionTokens, time.Since(res.StartedAt)); err != nil {
 		m.failRun(ctx, sess, st, "node_event_failed")
 		return
 	}
@@ -685,8 +684,7 @@ func (m *SessionManager) handleInterviewerError(ctx context.Context, sess domain
 			}
 			inputSummary := topic.Title + " (" + string(kind) + ")"
 			messageID := domain.NewID()
-			limiter := newWordLimiter(maxInterviewerWords)
-			res, streamErr := st.runner.streamInterviewer(retryCtx, nextAttempt, interviewerMessages(topic, transcript, kind, feedback), inputSummary, messageID, limiter)
+			res, streamErr := st.runner.streamInterviewer(retryCtx, nextAttempt, interviewerMessages(topic, transcript, kind, feedback), inputSummary, messageID, interviewerFallback(topic))
 			if streamErr != nil {
 				m.handleInterviewerError(retryCtx, sess, st, topic, kind, feedback, res.Attempt, streamErr, true)
 				return
@@ -709,7 +707,7 @@ func (m *SessionManager) handleInterviewerError(ctx context.Context, sess domain
 				m.failRun(retryCtx, sess, st, "message_event_failed")
 				return
 			}
-			if eventErr := st.runner.emitNodeCompleted(retryCtx, "interviewer", res.Attempt, &res.Model, summarize(res.Text, 80), res.Usage.PromptTokens, res.Usage.CompletionTokens, time.Since(res.StartedAt)); eventErr != nil {
+			if eventErr := st.runner.emitNodeCompleted(retryCtx, "interviewer", res.Attempt, &res.Model, interviewerSummary(res), res.Usage.PromptTokens, res.Usage.CompletionTokens, time.Since(res.StartedAt)); eventErr != nil {
 				m.failRun(retryCtx, sess, st, "node_event_failed")
 				return
 			}

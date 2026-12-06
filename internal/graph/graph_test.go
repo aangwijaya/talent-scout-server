@@ -520,20 +520,32 @@ func TestRunnerTruncationEmitsNodeFailed(t *testing.T) {
 	if !errors.Is(err, llm.ErrTruncated) {
 		t.Fatalf("error = %v, want ErrTruncated", err)
 	}
-	if calls != 1 {
-		t.Errorf("calls = %d, want 1 (truncation is not retryable)", calls)
+	if calls != 2 {
+		t.Errorf("calls = %d, want 2 (one truncation retry)", calls)
 	}
 
 	events, _ := st.ListNodeEvents(ctx, runID, 0)
-	if len(events) != 2 || events[0].Type != EventNodeStarted || events[1].Type != EventNodeFailed {
-		t.Fatalf("event types = %v, want [node.started node.failed]", eventTypes(t, st, runID))
+	want := []string{EventNodeStarted, EventNodeFailed, EventNodeStarted, EventNodeFailed}
+	if len(events) != len(want) {
+		t.Fatalf("event types = %v, want %v", eventTypes(t, st, runID), want)
 	}
-	var failed NodeFailed
-	if err := json.Unmarshal(events[1].Payload, &failed); err != nil {
-		t.Fatalf("unmarshal node.failed: %v", err)
+	for i := range want {
+		if events[i].Type != want[i] {
+			t.Errorf("event[%d] = %q, want %q", i, events[i].Type, want[i])
+		}
 	}
-	if failed.WillRetry {
-		t.Errorf("node.failed will_retry = true, want false for truncation")
+	var retry, final NodeFailed
+	if err := json.Unmarshal(events[1].Payload, &retry); err != nil {
+		t.Fatalf("unmarshal retry node.failed: %v", err)
+	}
+	if !retry.WillRetry {
+		t.Error("first node.failed will_retry = false, want true for the truncation retry")
+	}
+	if err := json.Unmarshal(events[3].Payload, &final); err != nil {
+		t.Fatalf("unmarshal final node.failed: %v", err)
+	}
+	if final.WillRetry {
+		t.Error("final node.failed will_retry = true, want false after the retry")
 	}
 }
 

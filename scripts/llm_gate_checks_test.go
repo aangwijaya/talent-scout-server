@@ -10,9 +10,11 @@ import (
 	"github.com/aangwijaya/talent-scout-server/internal/config"
 )
 
-// liveGateFloors ratchets config/models.yaml to the caps that survived the
-// 2026-11-20 live gates. See docs/LESSONS.md #79 (judge/scorer) and #81
-// (planner). Reasoning tokens count toward max_tokens, so a cap sized for the
+// liveGateFloors ratchets config/models.yaml to the caps the product requires:
+// running out of tokens must never end an interview or leak a partial reply.
+// The human set these on 2026-12-06 (server#119) after a live judge truncation
+// ended a session; they keep the live-gate headroom from docs/LESSONS.md #79,
+// #81 and #119. Reasoning tokens count toward max_tokens, so a cap sized for the
 // visible output truncates as soon as the prompt grows.
 //
 // Every LLM node in models.yaml must appear here. That is deliberate: adding a
@@ -20,13 +22,13 @@ import (
 // someone size the cap from a live gate instead of inheriting a too-small
 // default. Keep each floor at about 2x the largest completion observed live.
 var liveGateFloors = map[string]int{
-	"planner":          6000,
-	"interviewer":      4000,
-	"judge":            2400,
-	"scorer":           8000,
-	"authenticity":     2000,
-	"fluency":          2000,
-	"rubric_suggester": 3000,
+	"planner":          16000,
+	"interviewer":      8000,
+	"judge":            8000,
+	"scorer":           24000,
+	"authenticity":     6000,
+	"fluency":          6000,
+	"rubric_suggester": 8000,
 }
 
 func repoRoot(t *testing.T) string {

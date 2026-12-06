@@ -137,6 +137,160 @@ func collectedInterviewerDeltas(t *testing.T, events <-chan domain.NodeEvent) st
 	}
 }
 
+// A truncated reply is never shown: its buffered deltas are dropped, the node
+// retries once, and the retry's valid question is what the applicant sees.
+func TestInterviewerTruncatedSendsNoDeltasThenRetryQuestion(t *testing.T) {
+	st, sess := seedGraphSession(t)
+	const retryQuestion = "What did you measure before and after?"
+	var calls int
+	client := &stubClient{stream: func(req llm.Request, onDelta func(string) error) (llm.Response, error) {
+		if req.Node != "interviewer" {
+			return llm.Response{Content: FakeReplies[req.Node]}, nil
+		}
+		calls++
+		if calls == 1 {
+			_ = onDelta("The judge feedback says the answer was thin. Draft:")
+			return llm.Response{Content: "The judge feedback says the answer was thin. Draft:"}, llm.ErrTruncated
+		}
+		if err := onDelta(retryQuestion); err != nil {
+			return llm.Response{}, err
+		}
+		return llm.Response{Content: retryQuestion}, nil
+	}}
+	manager, _ := newTestManager(t, st, client)
+	events, cancel := manager.bus.SubscribeSession(sess.ID)
+	defer cancel()
+
+	if err := manager.Start(context.Background(), sess); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitIdle(t, manager, sess.ID)
+
+	if calls != 2 {
+		t.Errorf("interviewer calls = %d, want 2", calls)
+	}
+	if got := collectedInterviewerDeltas(t, events); got != retryQuestion {
+		t.Errorf("streamed text = %q, want only the retry question %q", got, retryQuestion)
+	}
+	messages, _ := st.ListMessagesBySession(context.Background(), sess.ID, false)
+	if len(messages) != 1 || messages[0].Content != retryQuestion {
+		t.Fatalf("messages = %+v, want only the retry question", messages)
+	}
+	if hasSessionEnded(t, st, sess.ID) {
+		t.Error("session ended after a truncated interviewer reply")
+	}
+}
+
+// A reply that is still truncated on the retry falls back to the topic's
+// planned question instead of showing the partial text or ending the run.
+func TestInterviewerTruncatedTwiceUsesFallback(t *testing.T) {
+	st, sess := seedGraphSession(t)
+	const fallback = "Walk me through a frontend performance problem you solved and how you measured it."
+	client := &stubClient{stream: func(req llm.Request, onDelta func(string) error) (llm.Response, error) {
+		if req.Node != "interviewer" {
+			return llm.Response{Content: FakeReplies[req.Node]}, nil
+		}
+		_ = onDelta("Partial internal text the applicant must never see")
+		return llm.Response{Content: "Partial internal text the applicant must never see"}, llm.ErrTruncated
+	}}
+	manager, _ := newTestManager(t, st, client)
+	events, cancel := manager.bus.SubscribeSession(sess.ID)
+	defer cancel()
+
+	if err := manager.Start(context.Background(), sess); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitIdle(t, manager, sess.ID)
+
+	got := collectedInterviewerDeltas(t, events)
+	if got != fallback {
+		t.Errorf("streamed text = %q, want the planned fallback question %q", got, fallback)
+	}
+	if strings.Contains(got, "Partial internal text") {
+		t.Error("the truncated text reached the applicant")
+	}
+	messages, _ := st.ListMessagesBySession(context.Background(), sess.ID, false)
+	if len(messages) != 1 || messages[0].Content != fallback {
+		t.Fatalf("messages = %+v, want the fallback question", messages)
+	}
+	if hasSessionEnded(t, st, sess.ID) {
+		t.Error("session ended instead of using the fallback question")
+	}
+}
+
+// Internal judge/instruction text in a reply fails the shape check: it is
+// retried once, then replaced by the fallback, never shown to the applicant.
+func TestInterviewerRejectsInternalText(t *testing.T) {
+	st, sess := seedGraphSession(t)
+	replies := []string{
+		"The judge feedback says the answer was thin. Ask one follow-up about metrics?",
+		"Draft: What did you measure before and after?",
+	}
+	var calls int
+	client := &stubClient{stream: func(req llm.Request, onDelta func(string) error) (llm.Response, error) {
+		if req.Node != "interviewer" {
+			return llm.Response{Content: FakeReplies[req.Node]}, nil
+		}
+		reply := replies[calls]
+		calls++
+		_ = onDelta(reply)
+		return llm.Response{Content: reply}, nil
+	}}
+	manager, _ := newTestManager(t, st, client)
+	events, cancel := manager.bus.SubscribeSession(sess.ID)
+	defer cancel()
+
+	if err := manager.Start(context.Background(), sess); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitIdle(t, manager, sess.ID)
+
+	if calls != 2 {
+		t.Errorf("interviewer calls = %d, want 2 (one retry)", calls)
+	}
+	got := collectedInterviewerDeltas(t, events)
+	for _, reply := range replies {
+		if strings.Contains(got, reply) {
+			t.Errorf("internal reply %q reached the applicant", reply)
+		}
+	}
+	messages, _ := st.ListMessagesBySession(context.Background(), sess.ID, false)
+	if len(messages) != 1 {
+		t.Fatalf("messages = %+v, want one fallback message", messages)
+	}
+	for _, marker := range []string{"judge", "feedback", "draft:", "Ask "} {
+		if strings.Contains(strings.ToLower(messages[0].Content), strings.ToLower(marker)) {
+			t.Errorf("stored message contains internal marker %q: %q", marker, messages[0].Content)
+		}
+	}
+}
+
+// The marker list lives in one place; every entry must reject a reply, and a
+// normal question must pass.
+func TestInterviewerReplyCheckRejectsInternalMarkers(t *testing.T) {
+	if len(interviewerReplyMarkers) == 0 {
+		t.Fatal("interviewerReplyMarkers is empty")
+	}
+	for _, marker := range interviewerReplyMarkers {
+		reply := "Could you explain your " + marker + " in that project?"
+		if err := checkInterviewerReply(reply); err == nil {
+			t.Errorf("reply with marker %q passed the check: %q", marker, reply)
+		}
+	}
+	if err := checkInterviewerReply("Ask one follow-up about metrics?"); err == nil {
+		t.Error("a line starting with Ask passed the check")
+	}
+	if err := checkInterviewerReply(""); err == nil {
+		t.Error("an empty reply passed the check")
+	}
+	if err := checkInterviewerReply("First question? And a second one?"); err == nil {
+		t.Error("a reply with two question marks passed the check")
+	}
+	if err := checkInterviewerReply("What did you measure before and after?"); err != nil {
+		t.Errorf("a valid question failed the check: %v", err)
+	}
+}
+
 func wordsText(n int) string {
 	words := make([]string, n)
 	for i := range words {

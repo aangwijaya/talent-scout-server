@@ -28,10 +28,11 @@ type OpenRouter struct {
 
 // NewOpenRouter returns a client using the given base URL (e.g.
 // https://openrouter.ai/api/v1) and API key. A nil http.Client defaults to one
-// with a 60s timeout; per-request timeouts still come from Request.Timeout.
+// with no overall timeout: each request's deadline comes from Request.Timeout,
+// which is per node and can be larger than 60 s for the bigger caps.
 func NewOpenRouter(baseURL, apiKey string, client *http.Client) *OpenRouter {
 	if client == nil {
-		client = &http.Client{Timeout: 60 * time.Second}
+		client = &http.Client{}
 	}
 	return &OpenRouter{baseURL: strings.TrimRight(baseURL, "/"), apiKey: apiKey, client: client, drainGrace: defaultDrainGrace}
 }

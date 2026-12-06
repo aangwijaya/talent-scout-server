@@ -23,6 +23,14 @@ Rules:
 
 ## Entries
 
+### 2026-12-06 — #119 Truncation and leaked reply shapes are handled in code, not only by caps
+- **Context:** A live voice interview ended after one answer: the judge hit `finish_reason=length` and the run failed; earlier in the same session the applicant saw the judge's feedback, instructions and a "Draft:" question because the interviewer forwarded a truncated stream.
+- **Problem:** `ErrTruncated` was treated as a non-retryable terminal error everywhere: the judge failed the run (`ErrUnavailable` was the only defaulted error), the interviewer kept the partial text it had already streamed, and the graph/session retry paths only recognised `ErrUnavailable`. Caps were also below what the reasoning model plus a long voice answer needs.
+- **Cause:** Truncation was modelled as "never retry/never show", but the product rule is "an interview must never end or leak internal text because a model ran out of tokens"; a bigger cap reduces the chance but cannot make it impossible.
+- **Lesson:** Handle `finish_reason=length` in code at both ends: retry it once at the node runner (judge then defaults, planner follows the `ErrUnavailable` manual-retry path, advisory nodes keep going), and for the streaming interviewer buffer the reply and validate it (one `?`, ≤80 words, no internal markers) before emitting any `message.delta`; a second failure uses the topic's planned question as a fallback. Size caps for the product (never truncate) with per-node `timeout_seconds` for the wall-clock room, and keep the marker list in one tested place.
+- **Follow-up:** tests in `internal/graph/truncation_retry_test.go`, `internal/graph/interviewer_test.go`, `internal/graph/session_test.go`, `internal/graph/graph_test.go`, `internal/config/models_test.go`; floors in `scripts/llm_gate_checks_test.go` and `.opencode/skills/llm-node-changes`
+- **Repeated?:** same family as the 2026-11-20 #79/#81 cap entries, but this one adds the deterministic code handling that caps cannot provide
+
 ### 2026-11-22 — #96 A live gate with a hand-picked node list misses new nodes
 - **Context:** Verifying server PR #95 found the live truncation gate checked only planner, judge, scorer and authenticity. The interviewer was labeled but never checked, and `rubric_suggester` was not labeled at all.
 - **Problem:** A guard-stopped interviewer stream can still end `finish_reason=length`, so it needs a different check; `rubric_suggester` was invisible because its prompt had no marker.

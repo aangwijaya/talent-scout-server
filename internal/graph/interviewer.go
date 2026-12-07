@@ -73,9 +73,13 @@ func checkInterviewerReply(reply string) error {
 }
 
 // interviewerFallback prefers the topic's planned question, which the planner
-// already wrote for this topic, and falls back to a fixed open question.
+// already wrote for this topic, and falls back to a fixed open question. The
+// seed question is planner output derived from the untrusted CV, so it must
+// pass the same reply check as a model reply before it is sent; a seed that
+// fails the check is replaced by the fixed question.
 func interviewerFallback(topic domain.Topic) string {
-	if question := strings.TrimSpace(topic.SeedQuestion); question != "" {
+	question := strings.TrimSpace(topic.SeedQuestion)
+	if question != "" && checkInterviewerReply(question) == nil {
 		return question
 	}
 	return fallbackInterviewerQuestion

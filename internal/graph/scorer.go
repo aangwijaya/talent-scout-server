@@ -214,13 +214,17 @@ func (m *SessionManager) runScoring(ctx context.Context, sess domain.Session, st
 		}
 
 		st.executed["scorer"] = true
-		resp, _, err := st.runner.runLLMNode(ctx, "scorer", attempt, llm.Request{
+		resp, emitted, err := st.runner.runLLMNode(ctx, "scorer", attempt, llm.Request{
 			Messages:       scorerMessages(job, topics, messages, aliases, criteria, feedback),
 			ResponseFormat: scorerResponseFormat(),
 		}, "rubric and transcript", nil)
 		if err != nil {
 			return err
 		}
+		// Continue from the attempt the runner actually emitted: a truncation
+		// retry advances it inside runLLMNode, and reusing the loop attempt would
+		// emit node.started(scorer, attempt=2) a second time.
+		attempt = emitted
 
 		output, parseErr := parseScorerOutput(resp.Content)
 		for _, key := range pending {

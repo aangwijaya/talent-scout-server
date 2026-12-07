@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -246,7 +247,7 @@ func TestInterviewerTruncatedSendsNoDeltasThenRetryQuestion(t *testing.T) {
 // planned question instead of showing the partial text or ending the run.
 func TestInterviewerTruncatedTwiceUsesFallback(t *testing.T) {
 	st, sess := seedGraphSession(t)
-	const fallback = "Walk me through a frontend performance problem you solved and how you measured it."
+	const fallback = "Walk me through a frontend performance problem you solved and how you measured it?"
 	client := &stubClient{stream: func(req llm.Request, onDelta func(string) error) (llm.Response, error) {
 		if req.Node != "interviewer" {
 			return llm.Response{Content: FakeReplies[req.Node]}, nil
@@ -327,6 +328,64 @@ func TestInterviewerRejectsInternalText(t *testing.T) {
 		if strings.Contains(strings.ToLower(messages[0].Content), strings.ToLower(marker)) {
 			t.Errorf("stored message contains internal marker %q: %q", marker, messages[0].Content)
 		}
+	}
+}
+
+// The topic's planned question is planner output derived from the untrusted CV,
+// so the fallback must run it through the same reply check. An unsafe seed
+// question is never sent; the fixed question is used instead.
+func TestInterviewerFallbackRejectsUnsafeSeedQuestion(t *testing.T) {
+	tests := []struct {
+		name string
+		seed string
+	}{
+		{name: "internal marker", seed: "What does the rubric say about this project?"},
+		{name: "two questions", seed: "Why did you choose that approach? What did you measure?"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st, sess := seedGraphSession(t)
+			plan := fmt.Sprintf(`{"topics":[
+				{"title":"Frontend depth","goal":"Assess frontend depth.","rubric_keys":["frontend_depth"],"seed_question":%q},
+				{"title":"System design","goal":"Assess system design.","rubric_keys":["system_design"],"seed_question":"How would you split a complex page into components?"},
+				{"title":"Testing and communication","goal":"Assess testing.","rubric_keys":["testing_quality","communication"],"seed_question":"How do you test an interactive UI?"}
+			]}`, tc.seed)
+			client := &stubClient{
+				stream: func(req llm.Request, onDelta func(string) error) (llm.Response, error) {
+					if req.Node != "interviewer" {
+						return llm.Response{Content: FakeReplies[req.Node]}, nil
+					}
+					_ = onDelta("Partial internal text the applicant must never see")
+					return llm.Response{Content: "Partial internal text the applicant must never see"}, llm.ErrTruncated
+				},
+				chat: func(req llm.Request) (llm.Response, error) {
+					if req.Node == "planner" {
+						return llm.Response{Content: plan}, nil
+					}
+					return llm.Response{Content: FakeReplies[req.Node]}, nil
+				},
+			}
+			manager, _ := newTestManager(t, st, client)
+			events, cancel := manager.bus.SubscribeSession(sess.ID)
+			defer cancel()
+
+			if err := manager.Start(context.Background(), sess); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			waitIdle(t, manager, sess.ID)
+
+			got := collectedInterviewerDeltas(t, events)
+			if got != fallbackInterviewerQuestion {
+				t.Errorf("streamed text = %q, want the fixed fallback question %q", got, fallbackInterviewerQuestion)
+			}
+			if strings.Contains(got, tc.seed) {
+				t.Errorf("unsafe seed question %q reached the applicant", tc.seed)
+			}
+			messages, _ := st.ListMessagesBySession(context.Background(), sess.ID, false)
+			if len(messages) != 1 || messages[0].Content != fallbackInterviewerQuestion {
+				t.Errorf("messages = %+v, want the fixed fallback question", messages)
+			}
+		})
 	}
 }
 

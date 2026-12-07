@@ -347,7 +347,7 @@ func TestInterviewerEmptyReplyFallsBack(t *testing.T) {
 		t.Errorf("events = %v, want node.failed for the empty first attempt", types)
 	}
 	messages, _ := st.ListMessagesBySession(context.Background(), sess.ID, false)
-	if len(messages) != 1 || messages[0].Content != "Walk me through a frontend performance problem you solved and how you measured it." {
+	if len(messages) != 1 || messages[0].Content != "Walk me through a frontend performance problem you solved and how you measured it?" {
 		t.Fatalf("messages = %+v, want the planned fallback question", messages)
 	}
 	fresh, _ := st.GetSession(context.Background(), sess.ID)

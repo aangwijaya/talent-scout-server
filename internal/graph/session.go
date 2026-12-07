@@ -457,10 +457,10 @@ func (m *SessionManager) runPlanner(ctx context.Context, sess domain.Session, st
 		plan, checkErrs, emitted, err := m.runPlannerOnce(ctx, sess, st, job, app, attempt, progress.feedback)
 		progress.nextAttempt = emitted + 1
 		if err != nil {
-			return nil, attempt, progress, err
+			return nil, emitted, progress, err
 		}
 		if len(checkErrs) == 0 {
-			return plan.Topics, attempt, progress, nil
+			return plan.Topics, emitted, progress, nil
 		}
 		progress.planChecks++
 		progress.feedback = checkErrs
@@ -500,7 +500,7 @@ func (m *SessionManager) runPlannerOnce(ctx context.Context, sess domain.Session
 
 	st.executed["plan_check"] = true
 	start := time.Now()
-	if err := st.runner.emitNodeStarted(ctx, "plan_check", attempt, nil, "validating plan"); err != nil {
+	if err := st.runner.emitNodeStarted(ctx, "plan_check", emitted, nil, "validating plan"); err != nil {
 		return Plan{}, nil, emitted, err
 	}
 	plan, parseErr := parsePlan(resp.Content)
@@ -514,17 +514,17 @@ func (m *SessionManager) runPlannerOnce(ctx context.Context, sess domain.Session
 	if len(checkErrs) > 0 {
 		summary = "invalid"
 	}
-	if err := st.runner.emitNodeCompleted(ctx, "plan_check", attempt, nil, summary, 0, 0, time.Since(start)); err != nil {
+	if err := st.runner.emitNodeCompleted(ctx, "plan_check", emitted, nil, summary, 0, 0, time.Since(start)); err != nil {
 		return Plan{}, nil, emitted, err
 	}
 
 	if len(checkErrs) == 0 {
-		if err := st.runner.EmitCheckPassed(ctx, "plan_check", attempt, "plan_topics", map[string]any{"topics": len(plan.Topics)}); err != nil {
+		if err := st.runner.EmitCheckPassed(ctx, "plan_check", emitted, "plan_topics", map[string]any{"topics": len(plan.Topics)}); err != nil {
 			return Plan{}, nil, emitted, err
 		}
 		return plan, nil, emitted, nil
 	}
-	if err := st.runner.EmitCheckFailed(ctx, "plan_check", attempt, "plan_topics", planCheckPayload(checkErrs)); err != nil {
+	if err := st.runner.EmitCheckFailed(ctx, "plan_check", emitted, "plan_topics", planCheckPayload(checkErrs)); err != nil {
 		return Plan{}, nil, emitted, err
 	}
 	return Plan{}, checkErrs, emitted, nil

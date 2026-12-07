@@ -190,7 +190,7 @@ func TestSessionStartEventOrder(t *testing.T) {
 func TestPlanCheckFailureRetriesThenFails(t *testing.T) {
 	st, sess := seedGraphSession(t)
 	client := &stubClient{chat: func(llm.Request) (llm.Response, error) {
-		return llm.Response{Content: `{"topics":[{"title":"only","goal":"g","rubric_keys":["frontend_depth"],"seed_question":"q?"}]}`}, nil
+		return llm.Response{Content: `{"topics":[{"title":"only","goal":"g","rubric_keys":["frontend_depth"],"seed_question":"q"}]}`}, nil
 	}}
 	manager, _ := newTestManager(t, st, client)
 	if err := manager.Start(context.Background(), sess); err != nil {

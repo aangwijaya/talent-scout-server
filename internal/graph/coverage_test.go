@@ -168,3 +168,77 @@ func TestGuardSpendsRemainingQuestionsOnUnaskedCriteria(t *testing.T) {
 		}
 	}
 }
+
+// The guard's unasked-criteria reservation is wired through runGuard, not only
+// tested in DecideGuard. The judge deliberately asks for a follow-up here: with
+// two questions left and two criteria not yet asked (system_design,
+// testing_quality), a follow-up must be dropped so both remaining questions go
+// to the topic that covers them. If runGuard passed UnaskedCriteria=0 the first
+// answer would be followed by a follow-up on the same topic instead.
+func TestGuardReservesRemainingQuestionsForUnaskedCriteriaOnFollowUp(t *testing.T) {
+	const plan = `{"topics":[
+		{"title":"Frontend","goal":"g","rubric_keys":["frontend_depth"],"seed_question":"Question one?"},
+		{"title":"Communication","goal":"g","rubric_keys":["communication"],"seed_question":"Question two?"},
+		{"title":"Coverage","goal":"g","rubric_keys":["system_design","testing_quality"],"seed_question":"Question three?"}
+	]}`
+	st, sess := seedGraphSession(t)
+	client := &stubClient{chat: func(req llm.Request) (llm.Response, error) {
+		switch req.Node {
+		case "planner":
+			return llm.Response{Content: plan}, nil
+		case "judge":
+			return llm.Response{Content: `{"verdict":"follow_up","reason":"more detail","missing":["detail"]}`}, nil
+		case "scorer":
+			return llm.Response{Content: allCriteriaScorerReply}, nil
+		default:
+			return llm.Response{Content: FakeReplies[req.Node]}, nil
+		}
+	}}
+	manager := scoringManager(t, st, client, 4)
+
+	if err := manager.Start(context.Background(), sess); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitIdle(t, manager, sess.ID)
+	finishWithAnswers(t, manager, sess, criterionAnswers...)
+
+	topics, err := manager.store.ListTopicsBySession(context.Background(), sess.ID)
+	if err != nil {
+		t.Fatalf("ListTopicsBySession: %v", err)
+	}
+	position := make(map[string]int, len(topics))
+	for _, topic := range topics {
+		position[topic.ID] = topic.Position
+	}
+	messages, err := manager.store.ListMessagesBySession(context.Background(), sess.ID, false)
+	if err != nil {
+		t.Fatalf("ListMessagesBySession: %v", err)
+	}
+	var askedPositions []int
+	for _, message := range messages {
+		if message.Role == domain.MessageRoleAssistant && message.TopicID != nil {
+			askedPositions = append(askedPositions, position[*message.TopicID])
+		}
+	}
+	// A follow-up on the first topic would make this [1,1,...]; the guard drops
+	// it so the remaining questions reach the unasked criteria's topic.
+	want := []int{1, 2, 3, 3}
+	if len(askedPositions) != len(want) {
+		t.Fatalf("questions asked on positions %v, want %v", askedPositions, want)
+	}
+	for i := range want {
+		if askedPositions[i] != want[i] {
+			t.Fatalf("questions asked on positions %v, want %v", askedPositions, want)
+		}
+	}
+
+	scores := scorerScores(t, manager.store, sess.ApplicationID)
+	for key, score := range scores {
+		if score.Status != domain.ScoreStatusValid || score.Score == nil {
+			t.Errorf("%s = %+v, want valid (the coverage topic asked both criteria)", key, score)
+		}
+	}
+	if completed := runCompletedPayload(t, sessionEvents(t, manager.store, sess.ID)); completed.NeedsManualCount != 0 {
+		t.Errorf("needs_manual_count = %d, want 0", completed.NeedsManualCount)
+	}
+}

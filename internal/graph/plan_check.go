@@ -64,8 +64,6 @@ func CheckPlan(plan Plan, rubric []domain.RubricCriterion) []PlanCheckError {
 		}
 		if strings.TrimSpace(topic.SeedQuestion) == "" {
 			errs = append(errs, PlanCheckError{Reason: fmt.Sprintf("topic %d seed_question must not be empty", position)})
-		} else if strings.Count(topic.SeedQuestion, "?") != 1 {
-			errs = append(errs, PlanCheckError{Reason: fmt.Sprintf("topic %d seed_question must contain exactly one question mark", position)})
 		}
 		for _, field := range []struct {
 			name  string

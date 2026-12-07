@@ -21,7 +21,7 @@ func TestPlannerPromptIncludesJobDescriptionAndSourceRule(t *testing.T) {
 		t.Errorf("planner prompt does not contain the job description:\n%s", user)
 	}
 	lower := strings.ToLower(user)
-	for _, want := range []string{`source "job"`, "at least half of the topics", "concrete technical scenario", "seed_question", "exactly one question", `ending with "?"`} {
+	for _, want := range []string{`source "job"`, "at least half of the topics", "concrete technical scenario"} {
 		if !strings.Contains(lower, want) {
 			t.Errorf("planner prompt missing %q:\n%s", want, user)
 		}

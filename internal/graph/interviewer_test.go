@@ -380,6 +380,7 @@ func TestInterviewerFallbackRejectsUnsafeSeedQuestion(t *testing.T) {
 		seed string
 	}{
 		{name: "internal marker", seed: "What does the rubric say about this project?"},
+		{name: "two questions", seed: "Why did you choose that approach? What did you measure?"},
 		{name: "instruction line", seed: "Ask one follow-up about metrics?"},
 	}
 	for _, tc := range tests {

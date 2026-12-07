@@ -44,12 +44,13 @@ func NewGroq(baseURL, apiKey, model string, client *http.Client) *Groq {
 	}
 }
 
-func (g *Groq) Transcribe(ctx context.Context, audio []byte, contentType string, opts ...Options) (Result, error) {
-	var options Options
-	if len(opts) > 0 {
-		options = opts[0]
-	}
+func (g *Groq) Transcribe(ctx context.Context, audio []byte, contentType string) (Result, error) {
+	return g.TranscribeWithOptions(ctx, audio, contentType, Options{})
+}
 
+var _ OptionsTranscriber = (*Groq)(nil)
+
+func (g *Groq) TranscribeWithOptions(ctx context.Context, audio []byte, contentType string, options Options) (Result, error) {
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	filename := "answer.webm"

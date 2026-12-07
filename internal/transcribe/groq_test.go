@@ -64,7 +64,7 @@ func TestGroqSendsVerboseJSONRequestAndParsesResponse(t *testing.T) {
 	defer server.Close()
 
 	client := NewGroq(server.URL, apiKey, "whisper-large-v3-turbo", server.Client())
-	result, err := client.Transcribe(context.Background(), []byte("webm-bytes"), "audio/webm;codecs=opus", Options{
+	result, err := client.TranscribeWithOptions(context.Background(), []byte("webm-bytes"), "audio/webm;codecs=opus", Options{
 		Language:   LanguageEnglish,
 		Vocabulary: []string{"SvelteKit", "searchParams"},
 	})
@@ -162,7 +162,7 @@ func TestFakeReturnsConfiguredResultAndError(t *testing.T) {
 	fake := NewFake()
 	fake.SetResult(Result{Transcript: "hello", Language: "en", DurationMS: 3000})
 	opts := Options{Language: LanguageEnglish, Vocabulary: []string{"Redis"}}
-	got, err := fake.Transcribe(context.Background(), []byte("audio"), "audio/webm", opts)
+	got, err := fake.TranscribeWithOptions(context.Background(), []byte("audio"), "audio/webm", opts)
 	if err != nil {
 		t.Fatalf("Transcribe: %v", err)
 	}

@@ -37,9 +37,15 @@ type Options struct {
 	Vocabulary []string
 }
 
-// Transcriber is the interface the audio upload handler calls. The variadic
-// options keep older callers working while the handler passes the interview
-// language and the job's vocabulary. Callers pass at most one Options.
+// Transcriber is the interface the audio upload handler calls.
 type Transcriber interface {
-	Transcribe(ctx context.Context, audio []byte, contentType string, opts ...Options) (Result, error)
+	Transcribe(ctx context.Context, audio []byte, contentType string) (Result, error)
+}
+
+// OptionsTranscriber is implemented by providers that can bias recognition with
+// the interview language and the job's vocabulary. The handler uses it when the
+// configured provider supports the hints and falls back to Transcriber otherwise.
+type OptionsTranscriber interface {
+	Transcriber
+	TranscribeWithOptions(ctx context.Context, audio []byte, contentType string, opts Options) (Result, error)
 }

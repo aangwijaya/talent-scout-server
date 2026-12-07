@@ -57,19 +57,19 @@ func (f *Fake) LastOptions() Options {
 	return f.lastOptions
 }
 
-func (f *Fake) Transcribe(_ context.Context, _ []byte, _ string, opts ...Options) (Result, error) {
+func (f *Fake) Transcribe(ctx context.Context, audio []byte, contentType string) (Result, error) {
+	return f.TranscribeWithOptions(ctx, audio, contentType, Options{})
+}
+
+func (f *Fake) TranscribeWithOptions(_ context.Context, _ []byte, _ string, opts Options) (Result, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
-	if len(opts) > 0 {
-		f.lastOptions = opts[0]
-	} else {
-		f.lastOptions = Options{}
-	}
+	f.lastOptions = opts
 	if f.err != nil {
 		return Result{}, f.err
 	}
 	return f.result, nil
 }
 
-var _ Transcriber = (*Fake)(nil)
+var _ OptionsTranscriber = (*Fake)(nil)

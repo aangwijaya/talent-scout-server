@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/aangwijaya/talent-scout-server/internal/config"
 	"github.com/aangwijaya/talent-scout-server/internal/domain"
 	"github.com/aangwijaya/talent-scout-server/internal/llm"
+	"github.com/aangwijaya/talent-scout-server/internal/session"
 )
 
 func TestInterviewerReplyEndsAtFirstQuestion(t *testing.T) {
@@ -378,6 +381,7 @@ func TestInterviewerFallbackRejectsUnsafeSeedQuestion(t *testing.T) {
 	}{
 		{name: "internal marker", seed: "What does the rubric say about this project?"},
 		{name: "two questions", seed: "Why did you choose that approach? What did you measure?"},
+		{name: "instruction line", seed: "Ask one follow-up about metrics?"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -525,5 +529,38 @@ func TestWordLimiterQuestionAfterTheLimitKeepsTheLimit(t *testing.T) {
 	}
 	if got := len(strings.Fields(l.Text())); got != maxInterviewerWords {
 		t.Errorf("stored words = %d, want %d", got, maxInterviewerWords)
+	}
+}
+
+// The streaming interviewer uses its own node timeout, so raising only the
+// interviewer's timeout_seconds is what gives a long reply more wall-clock time.
+func TestStreamInterviewerUsesNodeTimeout(t *testing.T) {
+	st, sess := seedGraphSession(t)
+	models := testModels()
+	node := models.Nodes["interviewer"]
+	node.TimeoutSeconds = 77
+	models.Nodes["interviewer"] = node
+
+	var got time.Duration
+	client := &stubClient{stream: func(req llm.Request, onDelta func(string) error) (llm.Response, error) {
+		if req.Node == "interviewer" {
+			got = req.Timeout
+		}
+		content := FakeReplies[req.Node]
+		if onDelta != nil {
+			_ = onDelta(content)
+		}
+		return llm.Response{Content: content}, nil
+	}}
+	cfg := config.Config{SessionMaxMinutes: 15, SessionMaxQuestions: 15}
+	manager := NewSessionManager(cfg, st, NewBus(st), client, models, session.NewRegistry(), nil)
+
+	if err := manager.Start(context.Background(), sess); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitIdle(t, manager, sess.ID)
+
+	if got != 77*time.Second {
+		t.Errorf("interviewer timeout = %s, want the node's 77s (not the shared %s)", got, models.Timeout())
 	}
 }

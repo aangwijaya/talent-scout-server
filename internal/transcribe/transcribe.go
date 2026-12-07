@@ -26,7 +26,20 @@ type Result struct {
 // it to the retryable 502 transcription_unavailable response.
 var ErrUnavailable = errors.New("transcription unavailable")
 
-// Transcriber is the interface the audio upload handler calls.
+// LanguageEnglish is the ISO 639-1 code for the language interviews run in today.
+const LanguageEnglish = "en"
+
+// Options carries the per-interview hints the provider needs to hear an answer
+// correctly. Language is an ISO 639-1 code (empty lets the provider detect it)
+// and Vocabulary is the job's technical terms used to bias the decoder.
+type Options struct {
+	Language   string
+	Vocabulary []string
+}
+
+// Transcriber is the interface the audio upload handler calls. The variadic
+// options keep older callers working while the handler passes the interview
+// language and the job's vocabulary. Callers pass at most one Options.
 type Transcriber interface {
-	Transcribe(ctx context.Context, audio []byte, contentType string) (Result, error)
+	Transcribe(ctx context.Context, audio []byte, contentType string, opts ...Options) (Result, error)
 }

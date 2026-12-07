@@ -449,7 +449,7 @@ type barrierTranscriber struct {
 	wg     sync.WaitGroup
 }
 
-func (b *barrierTranscriber) Transcribe(_ context.Context, _ []byte, _ string) (transcribe.Result, error) {
+func (b *barrierTranscriber) Transcribe(_ context.Context, _ []byte, _ string, _ ...transcribe.Options) (transcribe.Result, error) {
 	b.wg.Done()
 	b.wg.Wait()
 	return b.result, nil

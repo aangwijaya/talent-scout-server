@@ -10,10 +10,11 @@ import (
 // Fake is the deterministic, network-free transcriber used by tests and by
 // TRANSCRIBE_MODE=fake. Tests configure its single canned outcome.
 type Fake struct {
-	mu     sync.Mutex
-	result Result
-	err    error
-	calls  int
+	mu          sync.Mutex
+	result      Result
+	err         error
+	calls       int
+	lastOptions Options
 }
 
 func NewFake() *Fake {
@@ -49,10 +50,22 @@ func (f *Fake) Calls() int {
 	return f.calls
 }
 
-func (f *Fake) Transcribe(_ context.Context, _ []byte, _ string) (Result, error) {
+// LastOptions returns the options from the most recent Transcribe call.
+func (f *Fake) LastOptions() Options {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastOptions
+}
+
+func (f *Fake) Transcribe(_ context.Context, _ []byte, _ string, opts ...Options) (Result, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
+	if len(opts) > 0 {
+		f.lastOptions = opts[0]
+	} else {
+		f.lastOptions = Options{}
+	}
 	if f.err != nil {
 		return Result{}, f.err
 	}

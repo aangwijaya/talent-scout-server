@@ -18,7 +18,8 @@ import (
 const defaultGroqBaseURL = "https://api.groq.com/openai/v1"
 
 // Groq calls the OpenAI-compatible Groq transcription endpoint with
-// response_format=verbose_json. The language is not sent, so Groq detects it.
+// response_format=verbose_json. It sends the interview language and a prompt
+// seeded with the job's technical terms when the caller supplies them.
 type Groq struct {
 	endpoint string
 	apiKey   string
@@ -44,6 +45,12 @@ func NewGroq(baseURL, apiKey, model string, client *http.Client) *Groq {
 }
 
 func (g *Groq) Transcribe(ctx context.Context, audio []byte, contentType string) (Result, error) {
+	return g.TranscribeWithOptions(ctx, audio, contentType, Options{})
+}
+
+var _ OptionsTranscriber = (*Groq)(nil)
+
+func (g *Groq) TranscribeWithOptions(ctx context.Context, audio []byte, contentType string, options Options) (Result, error) {
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	filename := "answer.webm"
@@ -66,6 +73,13 @@ func (g *Groq) Transcribe(ctx context.Context, audio []byte, contentType string)
 	if err := writer.WriteField("response_format", "verbose_json"); err != nil {
 		return Result{}, fmt.Errorf("%w: write response_format: %v", ErrUnavailable, err)
 	}
+	// Send the interview language so the provider does not guess wrong (an
+	// English answer was once detected as Indonesian). Empty leaves detection on.
+	if language := strings.TrimSpace(options.Language); language != "" {
+		if err := writer.WriteField("language", language); err != nil {
+			return Result{}, fmt.Errorf("%w: write language: %v", ErrUnavailable, err)
+		}
+	}
 	// Word timings feed the advisory fluency metrics; segments carry the
 	// avg_logprob used for the transcript confidence.
 	if err := writer.WriteField("timestamp_granularities[]", "word"); err != nil {
@@ -75,8 +89,9 @@ func (g *Groq) Transcribe(ctx context.Context, audio []byte, contentType string)
 		return Result{}, fmt.Errorf("%w: write segment granularity: %v", ErrUnavailable, err)
 	}
 	// Whisper-style models drop disfluencies unless the prompt keeps them, so
-	// filler_rate is a lower bound even with this prompt.
-	if err := writer.WriteField("prompt", disfluencyPrompt); err != nil {
+	// filler_rate is a lower bound even with this prompt. The job's technical
+	// terms bias the decoder toward their correct spellings.
+	if err := writer.WriteField("prompt", transcriptionPrompt(options.Vocabulary)); err != nil {
 		return Result{}, fmt.Errorf("%w: write prompt: %v", ErrUnavailable, err)
 	}
 	if err := writer.Close(); err != nil {

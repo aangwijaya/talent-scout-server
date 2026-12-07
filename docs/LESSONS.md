@@ -23,6 +23,14 @@ Rules:
 
 ## Entries
 
+### 2026-12-07 — #121 Transcription needs the interview language and the job's terms
+- **Context:** A voice interview for Senior Frontend Engineer was scored from a transcript that mis-heard "SvelteKit" as "spell kit", "searchParams" as "search farm" and "page" as "patch"; one English answer was even detected as `id`.
+- **Problem:** `Groq.Transcribe` sent no `language` and only the fixed disfluency prompt, so the provider guessed both the language and the technical spellings.
+- **Cause:** The transcription hints were left at provider defaults even though the session already knows the job and the interview language.
+- **Lesson:** Make `language` an explicit per-call parameter (pass `en` today) and seed the Whisper prompt with the job's technical terms extracted in code (inner capitals, dots, digits, a known-tech list), deduplicated and capped below the 224-token prompt limit, keeping the disfluency prefix first. Build title/rubric terms before description terms so they survive the cap even with a long description.
+- **Follow-up:** tests in `internal/transcribe/groq_test.go` (language field, prompt prefix/terms/cap, fake options) and `internal/http/handlers/session_test.go` (handler passes the job vocabulary)
+- **Repeated?:** first time
+
 ### 2026-12-07 — #120 Coverage is a code decision, and the guard must reserve questions for it
 - **Context:** An interview could end before the last topic that covered a rubric criterion, yet the scorer still produced a low score for it from incidental evidence elsewhere. The planner also only needed to cover every criterion with a topic, not to reach every topic.
 - **Problem:** The scorer was the only place that decided whether a criterion was covered, and the guard reserved question budget per remaining topic, not per criterion that had not been asked about. A duplicate/earlier topic could consume the last questions while an unasked criterion's topic was still pending.

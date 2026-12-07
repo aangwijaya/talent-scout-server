@@ -331,6 +331,43 @@ func TestInterviewerRejectsInternalText(t *testing.T) {
 	}
 }
 
+// A cancelled parent (an external finish or shutdown) must not emit a
+// will_retry=true node.failed and a new node.started for the interviewer. The
+// closing node.failed is persisted through terminalContext even though the
+// request context is already cancelled.
+func TestCancelledInterviewerRetryPersistsTerminalFailureWithoutRetryPair(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	client := &stubClient{stream: func(req llm.Request, onDelta func(string) error) (llm.Response, error) {
+		cancel()
+		reply := "The judge feedback says the answer was thin?"
+		_ = onDelta(reply)
+		return llm.Response{Content: reply}, nil
+	}}
+	runner, mem := newCancelAwareRunner(t, client)
+
+	if _, err := runner.streamInterviewer(ctx, 1, []llm.Message{{Role: llm.RoleUser, Content: "ask"}}, "opening", domain.NewID(), fallbackInterviewerQuestion); err == nil {
+		t.Fatal("streamInterviewer succeeded, want the cancelled call to fail")
+	}
+
+	events, err := mem.ListNodeEvents(context.Background(), runner.RunID(), 0)
+	if err != nil {
+		t.Fatalf("ListNodeEvents: %v", err)
+	}
+	if len(events) != 2 || events[0].Type != EventNodeStarted || events[1].Type != EventNodeFailed {
+		t.Fatalf("events = %v, want [node.started node.failed]", eventTypes(t, mem, runner.RunID()))
+	}
+	var failed NodeFailed
+	if err := json.Unmarshal(events[1].Payload, &failed); err != nil {
+		t.Fatalf("unmarshal node.failed: %v", err)
+	}
+	if failed.WillRetry {
+		t.Error("node.failed will_retry = true after parent context cancellation, want false")
+	}
+	if failed.Error != "reply_rejected" {
+		t.Errorf("node.failed error = %q, want reply_rejected", failed.Error)
+	}
+}
+
 // The topic's planned question is planner output derived from the untrusted CV,
 // so the fallback must run it through the same reply check. An unsafe seed
 // question is never sent; the fixed question is used instead.

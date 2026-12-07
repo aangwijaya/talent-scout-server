@@ -353,9 +353,12 @@ func (r *Runner) streamInterviewer(ctx context.Context, attempt int, messages []
 			reject = llm.ErrTruncated
 		case err != nil && !errors.Is(err, errWordLimit) && !errors.Is(err, errQuestionDone):
 			// A real transport/config failure is terminal here; the session
-			// retry path owns it.
+			// retry path owns it. The terminal event must survive a cancelled
+			// parent, as the non-streaming runner's failure does.
 			r.logNodeFailed("interviewer", currentAttempt, err)
-			_ = r.emitNodeFailed(ctx, "interviewer", currentAttempt, &model, nodeFailedCode(err), false)
+			emitCtx, cancel := terminalContext(ctx)
+			_ = r.emitNodeFailed(emitCtx, "interviewer", currentAttempt, &model, nodeFailedCode(err), false)
+			cancel()
 			return streamResult{Attempt: currentAttempt, Model: model, StartedAt: start}, err
 		default:
 			reject = checkInterviewerReply(text)
@@ -377,6 +380,18 @@ func (r *Runner) streamInterviewer(ctx context.Context, attempt int, messages []
 				return streamResult{Attempt: currentAttempt, Model: model, StartedAt: start}, err
 			}
 			return streamResult{Text: fallback, Model: model, Attempt: currentAttempt, Usage: recordedUsage, StartedAt: start, Fallback: true}, nil
+		}
+
+		// A cancelled parent (an external finish or shutdown) is not retrying:
+		// emitting node.failed(will_retry=true) and a new node.started would leave
+		// a retry pair for a turn that will never run. Close this attempt with a
+		// terminal failure through a detached context, as runLLMNodeWithSummary does.
+		if ctx.Err() != nil {
+			r.logNodeFailed("interviewer", currentAttempt, reject)
+			emitCtx, cancel := terminalContext(ctx)
+			_ = r.emitNodeFailed(emitCtx, "interviewer", currentAttempt, &model, nodeFailedCode(reject), false)
+			cancel()
+			return streamResult{Attempt: currentAttempt, Model: model, StartedAt: start}, reject
 		}
 
 		rejectedRetried = true

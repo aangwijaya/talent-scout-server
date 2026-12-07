@@ -98,8 +98,99 @@ func TestScorerEvidenceRetryContinuesAttemptNumbers(t *testing.T) {
 	if len(retries) != 1 {
 		t.Fatalf("scorer loop.retry events = %d, want 1", len(retries))
 	}
-	if retries[0].Attempt != 3 || retries[0].MaxAttempts != 3 {
-		t.Errorf("scorer loop.retry = attempt %d / max %d, want 3 / 3", retries[0].Attempt, retries[0].MaxAttempts)
+	// The truncation retry pushed the attempt number to 2, so the two remaining
+	// evidence rounds end at attempt 4 even though this round succeeds at 3.
+	if retries[0].Attempt != 3 || retries[0].MaxAttempts != 4 {
+		t.Errorf("scorer loop.retry = attempt %d / max %d, want 3 / 4", retries[0].Attempt, retries[0].MaxAttempts)
+	}
+}
+
+// The evidence-check budget counts evidence rounds, not attempt numbers: a
+// truncation retry spends an attempt number but not an evidence round. After a
+// truncated attempt 1, round 1 is attempt 2; the remaining two rounds are
+// attempts 3 and 4, and the last loop.retry advertises attempt 4 as the end of
+// the budget. After round 3 fails there is no further retry and the criterion is
+// needs_manual. Every attempt number stays unique.
+func TestScorerEvidenceBudgetCountsRoundsNotTruncationRetries(t *testing.T) {
+	st, sess := seedGraphSession(t)
+	answers := []string{
+		"I moved the state into a separate store so each page stayed small and easy to test.",
+		"Props were crossing four layers, and I explained the tradeoff to the team before we changed it.",
+		"I moved the state into a separate store so each page stayed small and easy to test.",
+	}
+	const invalidScores = `{"scores":[
+		{"rubric_key":"frontend_depth","score":4,"rationale":"x","evidence":[{"message_id":"m1","quote":"this quote is not in any answer"}]},
+		{"rubric_key":"system_design","score":3,"rationale":"x","evidence":[{"message_id":"m2","quote":"this quote is not in any answer"}]},
+		{"rubric_key":"testing_quality","score":4,"rationale":"x","evidence":[{"message_id":"m1","quote":"this quote is not in any answer"}]},
+		{"rubric_key":"communication","score":4,"rationale":"x","evidence":[{"message_id":"m2","quote":"this quote is not in any answer"}]}
+	]}`
+	var scorerCalls int
+	client := &stubClient{
+		stream: func(req llm.Request, onDelta func(string) error) (llm.Response, error) {
+			content := FakeReplies[req.Node]
+			if onDelta != nil {
+				_ = onDelta(content)
+			}
+			return llm.Response{Content: content}, nil
+		},
+		chat: func(req llm.Request) (llm.Response, error) {
+			switch req.Node {
+			case "judge":
+				return sufficientJudgeReply()
+			case "scorer":
+				scorerCalls++
+				if scorerCalls == 1 {
+					return llm.Response{}, llm.ErrTruncated
+				}
+				return llm.Response{Content: invalidScores}, nil
+			default:
+				return llm.Response{Content: FakeReplies[req.Node]}, nil
+			}
+		},
+	}
+	manager := scoringManager(t, st, client, 15)
+	if err := manager.Start(context.Background(), sess); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	waitIdle(t, manager, sess.ID)
+	finishWithAnswers(t, manager, sess, answers...)
+
+	if scorerCalls != 4 {
+		t.Fatalf("scorer calls = %d, want 4 (truncated attempt + three evidence rounds)", scorerCalls)
+	}
+
+	events := sessionEvents(t, st, sess.ID)
+	if got, want := eventAttempts(t, events, "scorer"), []int{1, 2, 3, 4}; !slices.Equal(got, want) {
+		t.Errorf("scorer node.started attempts = %v, want %v (every attempt number unique)", got, want)
+	}
+
+	var retries []LoopRetry
+	for _, event := range events {
+		if event.Type != EventLoopRetry || event.NodeID == nil || *event.NodeID != "scorer" {
+			continue
+		}
+		var payload LoopRetry
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatalf("unmarshal loop.retry: %v", err)
+		}
+		retries = append(retries, payload)
+	}
+	if len(retries) != 2 {
+		t.Fatalf("scorer loop.retry events = %d, want 2 (none after the final round)", len(retries))
+	}
+	for i, want := range []LoopRetry{
+		{Attempt: 3, MaxAttempts: 4, Reason: "quote_not_found"},
+		{Attempt: 4, MaxAttempts: 4, Reason: "quote_not_found"},
+	} {
+		if retries[i].Attempt != want.Attempt || retries[i].MaxAttempts != want.MaxAttempts || retries[i].Reason != want.Reason {
+			t.Errorf("loop.retry[%d] = attempt %d / max %d / %s, want attempt %d / max %d / %s",
+				i, retries[i].Attempt, retries[i].MaxAttempts, retries[i].Reason, want.Attempt, want.MaxAttempts, want.Reason)
+		}
+	}
+
+	system := scorerScores(t, st, sess.ApplicationID)["system_design"]
+	if system.Status != domain.ScoreStatusNeedsManual {
+		t.Errorf("system_design status = %q, want needs_manual after the final round", system.Status)
 	}
 }
 

@@ -338,7 +338,7 @@ func (h *Jobs) suggestRubric(ctx context.Context, title, description string) (ru
 		Messages:       prompts.RubricSuggesterMessages(title, description),
 		Temperature:    h.models.Temperature("rubric_suggester"),
 		MaxTokens:      node.MaxTokens,
-		Timeout:        h.models.Timeout(),
+		Timeout:        h.models.TimeoutFor("rubric_suggester"),
 		MaxRetries:     h.models.MaxRetries(),
 		ResponseFormat: rubricSuggestionResponseFormat(),
 	}

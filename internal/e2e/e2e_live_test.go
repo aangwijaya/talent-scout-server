@@ -48,7 +48,7 @@ func TestLiveEndToEnd(t *testing.T) {
 		t.Run(filepath.Base(cv), func(t *testing.T) {
 			recorder := &recordingTransport{base: http.DefaultTransport}
 			defer reportLLMCalls(t, recorder)
-			client := &http.Client{Transport: recorder, Timeout: 90 * time.Second}
+			client := &http.Client{Transport: recorder, Timeout: liveLLMClientTimeout}
 			live := NewHarness(t, HarnessOptions{
 				Live:    true,
 				BaseURL: baseURL,
@@ -131,7 +131,7 @@ func TestLiveEvidenceRetryFixture(t *testing.T) {
 
 	recorder := &recordingTransport{base: http.DefaultTransport}
 	defer reportLLMCalls(t, recorder)
-	client := &http.Client{Transport: recorder, Timeout: 90 * time.Second}
+	client := &http.Client{Transport: recorder, Timeout: liveLLMClientTimeout}
 	live := NewHarness(t, HarnessOptions{
 		Live:    true,
 		BaseURL: baseURL,

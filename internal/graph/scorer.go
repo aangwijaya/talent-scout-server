@@ -203,9 +203,14 @@ func (m *SessionManager) runScoring(ctx context.Context, sess domain.Session, st
 	validEvidence := make(map[string][]domain.ScoreEvidence)
 	pending := append([]string(nil), scorableKeys...)
 	feedback := ""
+	// attempt is the node attempt number, continuing from whatever the runner
+	// emitted. evidenceRound counts only evidence_check rounds: a truncation or
+	// transport retry advances the attempt number but never spends an evidence
+	// round, so the 3-round budget stays intact.
 	attempt := 1
+	evidenceRound := 1
 
-	for attempt <= maxScorerAttempts && len(scorableKeys) > 0 {
+	for evidenceRound <= maxScorerAttempts && len(scorableKeys) > 0 {
 		criteria := make([]domain.RubricCriterion, 0, len(pending))
 		for _, key := range pending {
 			if criterion, ok := byKey[key]; ok {
@@ -214,13 +219,17 @@ func (m *SessionManager) runScoring(ctx context.Context, sess domain.Session, st
 		}
 
 		st.executed["scorer"] = true
-		resp, _, err := st.runner.runLLMNode(ctx, "scorer", attempt, llm.Request{
+		resp, emitted, err := st.runner.runLLMNode(ctx, "scorer", attempt, llm.Request{
 			Messages:       scorerMessages(job, topics, messages, aliases, criteria, feedback),
 			ResponseFormat: scorerResponseFormat(),
 		}, "rubric and transcript", nil)
 		if err != nil {
 			return err
 		}
+		// Continue from the attempt the runner actually emitted: a truncation
+		// retry advances it inside runLLMNode, and reusing the loop attempt would
+		// emit node.started(scorer, attempt=2) a second time.
+		attempt = emitted
 
 		output, parseErr := parseScorerOutput(resp.Content)
 		for _, key := range pending {
@@ -285,7 +294,7 @@ func (m *SessionManager) runScoring(ctx context.Context, sess domain.Session, st
 		if err := st.runner.EmitCheckFailed(ctx, "evidence_check", attempt, evidenceCheckName, checkErrors); err != nil {
 			return err
 		}
-		if attempt == maxScorerAttempts {
+		if evidenceRound == maxScorerAttempts {
 			break
 		}
 
@@ -294,13 +303,19 @@ func (m *SessionManager) runScoring(ctx context.Context, sess domain.Session, st
 		if parseErr != nil {
 			feedback = "scorer reply was not valid JSON: " + parseErr.Error() + "\n" + feedback
 		}
-		if err := st.runner.EmitLoopRetry(ctx, "scorer", attempt+1, maxScorerAttempts, evidenceCheckReason, feedback); err != nil {
+		evidenceRound++
+		nextAttempt := attempt + 1
+		// max_attempts is the attempt number of the last evidence round the
+		// budget still allows, so it grows when a truncation/transport retry
+		// pushed the attempt number forward (the planner rule in EVENTS.md §4).
+		maxAttempts := nextAttempt + (maxScorerAttempts - evidenceRound)
+		if err := st.runner.EmitLoopRetry(ctx, "scorer", nextAttempt, maxAttempts, evidenceCheckReason, feedback); err != nil {
 			return err
 		}
 		if err := st.runner.EmitEdge(ctx, "evidence_check", "scorer", "retry"); err != nil {
 			return err
 		}
-		attempt++
+		attempt = nextAttempt
 	}
 
 	if len(scorableKeys) == 0 {

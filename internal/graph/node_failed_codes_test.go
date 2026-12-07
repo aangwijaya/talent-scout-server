@@ -3,6 +3,7 @@ package graph
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -214,13 +215,62 @@ func TestInterviewerEmptyReplyUsesEmptyReplyCode(t *testing.T) {
 	}
 }
 
+// A node that is still truncated after its one retry reports the terminal
+// attempt as `truncated` too, with will_retry=false.
+func TestLLMNodeFailedTruncatedUsesTruncatedCode(t *testing.T) {
+	runner, st, ctx := newRunner(t)
+	runner.llm = &stubClient{chat: func(req llm.Request) (llm.Response, error) {
+		return llm.Response{}, llm.ErrTruncated
+	}}
+
+	if _, err := runner.RunLLMNode(ctx, "planner", 1, llm.Request{
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: "plan"}},
+	}, "", nil); !errors.Is(err, llm.ErrTruncated) {
+		t.Fatalf("RunLLMNode error = %v, want ErrTruncated", err)
+	}
+
+	events, err := st.ListNodeEvents(ctx, runner.RunID(), 0)
+	if err != nil {
+		t.Fatalf("ListNodeEvents: %v", err)
+	}
+	var failures []NodeFailed
+	for _, event := range events {
+		if event.Type != EventNodeFailed || event.NodeID == nil || *event.NodeID != "planner" {
+			continue
+		}
+		var payload NodeFailed
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatalf("unmarshal node.failed: %v", err)
+		}
+		failures = append(failures, payload)
+	}
+	if len(failures) != 2 {
+		t.Fatalf("planner node.failed events = %d, want 2 (retry and final)", len(failures))
+	}
+	if failures[0].Error != "truncated" || !failures[0].WillRetry {
+		t.Errorf("first node.failed = %+v, want truncated/will_retry=true", failures[0])
+	}
+	if failures[1].Error != "truncated" || failures[1].WillRetry {
+		t.Errorf("final node.failed = %+v, want truncated/will_retry=false", failures[1])
+	}
+}
+
 func TestNodeFailedCodesAreClosedList(t *testing.T) {
-	valid := map[string]bool{"timeout": true, "llm_unavailable": true, "empty_reply": true, "llm_error": true}
+	valid := map[string]bool{
+		"timeout":         true,
+		"llm_unavailable": true,
+		"empty_reply":     true,
+		"truncated":       true,
+		"reply_rejected":  true,
+		"llm_error":       true,
+	}
 	for name, err := range map[string]error{
 		"deadline":    fmt.Errorf("wrapped: %w", context.DeadlineExceeded),
 		"unavailable": fmt.Errorf("wrapped: %w", llm.ErrUnavailable),
 		"retryable":   &llm.RetryableError{Err: fmt.Errorf("upstream status 503")},
 		"empty_reply": errEmptyReply,
+		"truncated":   fmt.Errorf("wrapped: %w", llm.ErrTruncated),
+		"rejected":    fmt.Errorf("wrapped: %w", errReplyShape),
 		"other":       fmt.Errorf("status 400: %s", leakedTransportDetail),
 		"nil-ish":     fmt.Errorf("some other failure"),
 	} {
@@ -240,6 +290,12 @@ func TestNodeFailedCodesAreClosedList(t *testing.T) {
 	}
 	if got := nodeFailedCode(errEmptyReply); got != "empty_reply" {
 		t.Errorf("nodeFailedCode(errEmptyReply) = %q, want empty_reply", got)
+	}
+	if got := nodeFailedCode(llm.ErrTruncated); got != "truncated" {
+		t.Errorf("nodeFailedCode(ErrTruncated) = %q, want truncated", got)
+	}
+	if got := nodeFailedCode(fmt.Errorf("wrapped: %w", errReplyShape)); got != "reply_rejected" {
+		t.Errorf("nodeFailedCode(errReplyShape) = %q, want reply_rejected", got)
 	}
 	if got := nodeFailedCode(fmt.Errorf("status 400: %s", leakedTransportDetail)); got != "llm_error" {
 		t.Errorf("nodeFailedCode(non-retryable) = %q, want llm_error", got)

@@ -2,6 +2,7 @@ package graph
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 	"unicode/utf8"
@@ -79,7 +80,7 @@ func (r *Runner) runLLMNodeWithSummary(ctx context.Context, nodeID string, attem
 	req.Temperature = r.models.Temperature(nodeID)
 	req.MaxTokens = node.MaxTokens
 	req.Stream = node.Stream
-	req.Timeout = r.models.Timeout()
+	req.Timeout = r.models.TimeoutFor(nodeID)
 	req.MaxRetries = r.models.MaxRetries()
 	if node.Reasoning != nil {
 		req.Reasoning = &llm.ReasoningConfig{Effort: node.Reasoning.Effort}
@@ -87,6 +88,7 @@ func (r *Runner) runLLMNodeWithSummary(ctx context.Context, nodeID string, attem
 
 	model := node.Model
 	currentAttempt := attempt
+	logicalBase := attempt
 	start := time.Now()
 	req.OnRetry = func(failedAttempt int, err error) {
 		// A cancelled parent is shutting down, not retrying: emitting a retry
@@ -95,8 +97,9 @@ func (r *Runner) runLLMNodeWithSummary(ctx context.Context, nodeID string, attem
 			return
 		}
 		// failedAttempt is local to this LLM call (1 on the first transport
-		// retry); offset it by the loop attempt so numbering is continuous.
-		failed := attempt + failedAttempt - 1
+		// retry); offset it by the logical attempt so numbering is continuous
+		// even after a truncation retry advanced the attempt.
+		failed := logicalBase + failedAttempt - 1
 		r.logNodeFailed(nodeID, failed, err)
 		_ = r.emitNodeFailed(ctx, nodeID, failed, &model, nodeFailedCode(err), true)
 		currentAttempt = failed + 1
@@ -109,12 +112,30 @@ func (r *Runner) runLLMNodeWithSummary(ctx context.Context, nodeID string, attem
 	}
 
 	var resp llm.Response
-	if req.Stream {
-		resp, err = r.llm.Stream(ctx, req, onDelta)
-	} else {
-		resp, err = r.llm.Chat(ctx, req)
-	}
-	if err != nil {
+	truncationRetried := false
+	for {
+		logicalBase = currentAttempt
+		if req.Stream {
+			resp, err = r.llm.Stream(ctx, req, onDelta)
+		} else {
+			resp, err = r.llm.Chat(ctx, req)
+		}
+		if err == nil {
+			break
+		}
+		// Running out of tokens is retried once, like the transport retry: a
+		// bigger cap normally prevents it, and the retry can succeed when the
+		// caller's prompt was the only reason the reply was long. A second
+		// truncation is terminal.
+		if errors.Is(err, llm.ErrTruncated) && !truncationRetried && ctx.Err() == nil {
+			truncationRetried = true
+			r.logNodeFailed(nodeID, currentAttempt, err)
+			_ = r.emitNodeFailed(ctx, nodeID, currentAttempt, &model, nodeFailedCode(err), true)
+			currentAttempt++
+			start = time.Now()
+			_ = r.emitNodeStarted(ctx, nodeID, currentAttempt, &model, inputSummary)
+			continue
+		}
 		r.logNodeFailed(nodeID, currentAttempt, err)
 		// The terminal event must survive a cancelled/deadline context, or the
 		// persisted node.started would have no terminal partner (§5).

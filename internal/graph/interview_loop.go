@@ -36,10 +36,11 @@ func (m *SessionManager) judgeAndGuard(ctx context.Context, sess domain.Session,
 		return
 	}
 	if err != nil {
-		// The judge is a gate with a safe default: a transport outage after its
-		// retry continues with sufficient, exactly like invalid JSON. Any other
-		// failure (config, event persistence) still ends the run.
-		if !errors.Is(err, llm.ErrUnavailable) {
+		// The judge is a gate with a safe default: a transport outage or a reply
+		// that is still truncated after its retry continues with sufficient,
+		// exactly like invalid JSON. Any other failure (config, event
+		// persistence) still ends the run.
+		if !errors.Is(err, llm.ErrUnavailable) && !errors.Is(err, llm.ErrTruncated) {
 			m.failRun(ctx, sess, st, "judge_failed")
 			return
 		}

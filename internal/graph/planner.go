@@ -48,6 +48,7 @@ func plannerUser(job domain.Job, cvText string, feedback []PlanCheckError) strin
 	b.WriteString("\n\nReturn only JSON matching this shape: ")
 	b.WriteString(`{"topics":[{"title":"...","goal":"...","rubric_keys":["..."],"seed_question":"...","source":"job|cv"}]}`)
 	b.WriteString("\nUse 3 to 5 topics. Every rubric key must appear in at least one topic and every rubric_keys entry must exist in the rubric.")
+	b.WriteString("\nEach seed_question must be exactly one question, ending with \"?\" (one question mark).")
 	b.WriteString("\nAt least half of the topics, rounded up, must have source \"job\" and come from the role's requirements and level; their seed_question must be a concrete technical scenario fitting that level. Use source \"cv\" only to personalise a topic with the applicant's experience, never to replace the role's requirements.")
 	if len(feedback) > 0 {
 		b.WriteString("\nThe previous plan was rejected for these reasons; fix them:\n")
@@ -95,9 +96,12 @@ func plannerResponseFormat() *llm.ResponseFormat {
 	topic := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"title":         property(),
-			"goal":          property(),
-			"seed_question": property(),
+			"title": property(),
+			"goal":  property(),
+			"seed_question": map[string]any{
+				"type":        "string",
+				"description": "One question ending with exactly one '?'",
+			},
 			"source": map[string]any{
 				"type": "string",
 				"enum": []string{topicSourceJob, topicSourceCV},

@@ -10,9 +10,9 @@ import (
 
 func validPlan() Plan {
 	return Plan{Topics: []PlannedTopic{
-		{Title: "A", Goal: "goal a", RubricKeys: []string{"a"}, SeedQuestion: "question a"},
-		{Title: "B", Goal: "goal b", RubricKeys: []string{"b"}, SeedQuestion: "question b"},
-		{Title: "C", Goal: "goal c", RubricKeys: []string{"c"}, SeedQuestion: "question c"},
+		{Title: "A", Goal: "goal a", RubricKeys: []string{"a"}, SeedQuestion: "question a?"},
+		{Title: "B", Goal: "goal b", RubricKeys: []string{"b"}, SeedQuestion: "question b?"},
+		{Title: "C", Goal: "goal c", RubricKeys: []string{"c"}, SeedQuestion: "question c?"},
 	}}
 }
 
@@ -24,7 +24,7 @@ func sourcedPlanJSON(sources ...string) string {
 	keys := []string{"a", "b", "c", "d"}
 	topics := make([]string, len(sources))
 	for i, source := range sources {
-		topics[i] = fmt.Sprintf(`{"title":"topic","goal":"goal","rubric_keys":[%q],"seed_question":"question","source":%q}`, keys[i], source)
+		topics[i] = fmt.Sprintf(`{"title":"topic","goal":"goal","rubric_keys":[%q],"seed_question":"question?","source":%q}`, keys[i], source)
 	}
 	return `{"topics":[` + strings.Join(topics, ",") + `]}`
 }
@@ -63,7 +63,7 @@ func TestParsePlanDropsInternalSource(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parsePlan: %v", err)
 	}
-	if plan.Topics[0].Title != "topic" || plan.Topics[0].SeedQuestion != "question" {
+	if plan.Topics[0].Title != "topic" || plan.Topics[0].SeedQuestion != "question?" {
 		t.Errorf("parsePlan lost topic fields: %+v", plan.Topics[0])
 	}
 }
@@ -72,10 +72,46 @@ func TestCheckPlanAcceptsBoundaryLengths(t *testing.T) {
 	plan := validPlan()
 	plan.Topics[0].Title = strings.Repeat("t", maxTopicTitleChars)
 	plan.Topics[0].Goal = strings.Repeat("g", maxTopicTextChars)
-	plan.Topics[0].SeedQuestion = strings.Repeat("q", maxTopicTextChars)
+	plan.Topics[0].SeedQuestion = strings.Repeat("q", maxTopicTextChars-1) + "?"
 
 	if errs := CheckPlan(plan, planRubric()); len(errs) != 0 {
 		t.Errorf("CheckPlan(boundary lengths) = %v, want no errors", errs)
+	}
+}
+
+// A seed question is only usable as a fallback when it is one real question, so
+// plan_check rejects a seed with no question mark or more than one.
+func TestCheckPlanRequiresOneQuestionMarkInSeed(t *testing.T) {
+	cases := []struct {
+		name string
+		seed string
+		want bool
+	}{
+		{"no question mark", "Tell me about a project you shipped", false},
+		{"two question marks", "What did you build? Why did it matter?", false},
+		{"one question mark", "What did you build and why did it matter?", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := validPlan()
+			plan.Topics[0].SeedQuestion = tc.seed
+			errs := CheckPlan(plan, planRubric())
+			if tc.want {
+				if len(errs) != 0 {
+					t.Fatalf("CheckPlan(%q) = %v, want no errors", tc.seed, errs)
+				}
+				return
+			}
+			found := false
+			for _, err := range errs {
+				if strings.Contains(err.Reason, "exactly one question mark") {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("CheckPlan(%q) = %v, want a seed question-mark rejection", tc.seed, errs)
+			}
+		})
 	}
 }
 

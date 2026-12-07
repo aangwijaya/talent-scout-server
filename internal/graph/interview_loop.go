@@ -147,6 +147,14 @@ func (m *SessionManager) runGuard(ctx context.Context, sess domain.Session, st *
 		if err != nil {
 			return "", err
 		}
+		messages, err := m.store.ListMessagesBySession(ctx, sess.ID, false)
+		if err != nil {
+			return "", err
+		}
+		job, _, err := m.loadPlannerInputs(ctx, sess)
+		if err != nil {
+			return "", err
+		}
 		remaining := 0
 		for _, candidate := range topics {
 			if candidate.Status == domain.TopicStatusPending {
@@ -160,6 +168,7 @@ func (m *SessionManager) runGuard(ctx context.Context, sess domain.Session, st *
 			StartedAt:       fresh.StartedAt,
 			Now:             time.Now().UTC(),
 			RemainingTopics: remaining,
+			UnaskedCriteria: len(unaskedRubricKeys(job.Rubric, topics, messages)),
 			MaxFollowUps:    maxFollowUpsPerTopic,
 			MaxQuestions:    m.cfg.SessionMaxQuestions,
 			MaxMinutes:      m.cfg.SessionMaxMinutes,
@@ -181,27 +190,48 @@ func (m *SessionManager) activateNextTopic(ctx context.Context, current domain.T
 	if err != nil {
 		return domain.Topic{}, false, err
 	}
-	var next *domain.Topic
-	for i := range topics {
-		if topics[i].Status != domain.TopicStatusPending {
-			continue
-		}
-		if topics[i].Position <= current.Position {
-			continue
-		}
-		if next == nil || topics[i].Position < next.Position {
-			next = &topics[i]
-		}
+	messages, err := m.store.ListMessagesBySession(ctx, current.SessionID, false)
+	if err != nil {
+		return domain.Topic{}, false, err
 	}
-	if next == nil {
-		for i := range topics {
-			if topics[i].Status != domain.TopicStatusPending {
-				continue
-			}
-			if next == nil || topics[i].Position < next.Position {
-				next = &topics[i]
+	asked := askedRubricKeys(topics, messages)
+	coversUnasked := func(topic domain.Topic) bool {
+		for _, key := range topic.RubricKeys {
+			if _, ok := asked[key]; !ok {
+				return true
 			}
 		}
+		return false
+	}
+	// Prefer a pending topic that still has to ask about an uncovered criterion,
+	// so the question budget cannot be spent re-covering criteria already asked.
+	find := func(requireUnasked bool) *domain.Topic {
+		for _, afterOnly := range []bool{true, false} {
+			var next *domain.Topic
+			for i := range topics {
+				topic := &topics[i]
+				if topic.Status != domain.TopicStatusPending {
+					continue
+				}
+				if afterOnly && topic.Position <= current.Position {
+					continue
+				}
+				if requireUnasked && !coversUnasked(*topic) {
+					continue
+				}
+				if next == nil || topic.Position < next.Position {
+					next = topic
+				}
+			}
+			if next != nil {
+				return next
+			}
+		}
+		return nil
+	}
+	next := find(true)
+	if next == nil {
+		next = find(false)
 	}
 	if next == nil {
 		return domain.Topic{}, false, nil

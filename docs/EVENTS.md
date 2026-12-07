@@ -20,7 +20,7 @@ data: {"run_id":"7c9e6679-…","seq":42,"ts":"2026-11-04T06:30:01Z","node_id":"j
 
 - `id` = `seq` (monotonically increasing integer per run; the session stream uses the same run seq). The client sends `Last-Event-ID` on reconnect → the server replays events with `seq > Last-Event-ID` from `node_events`, then continues live. The `since_seq` query = manual alternative.
 - **Session replay filter.** Replaying `GET /sessions/{token}/events` returns only `session.*`, `message.completed`, and `error`. `message.delta` is never persisted and never replayed; after a reconnect the client rebuilds the transcript from `GET /api/v1/sessions/{token}/messages`. The run stream replays all run events.
-- **Final text.** `message.completed` is authoritative: the client always renders `message.content`, replacing any accumulated `message.delta` chunks. The server stops streaming at the 120-word limit, so the streamed text and the stored text are identical.
+- **Final text.** `message.completed` is authoritative: the client always renders `message.content`, replacing any accumulated `message.delta` chunks. The interviewer buffers its reply and emits `message.delta` only after the reply passes the server's shape check, and stops at the 120-word limit, so the streamed text and the stored text are identical.
 - Heartbeat: a `: ping` comment line every 15 seconds (not an event).
 - The `data` envelope is always: `run_id`, `seq`, `ts`, `node_id` (nullable), `attempt` (nullable, 1-based), `data` (event-specific payload).
 - Response headers: `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`.
@@ -33,7 +33,7 @@ The stream can be opened for a session in `invited` status. The client opens it 
 | Event | Payload `data` | When |
 |---|---|---|
 | `session.updated` | `{ "status": "active", "deadline_at": "...", "question_count": 3, "max_questions": 15, "current_topic": { "position": 2, "title": "...", "total": 4 } }` | After start, on topic change, after each answer |
-| `message.delta` | `{ "message_id": "7c9e6679-…", "delta": "text chunk" }` | Streaming tokens of the Interviewer reply; the server stops at the 120-word limit |
+| `message.delta` | `{ "message_id": "7c9e6679-…", "delta": "text chunk" }` | Streaming tokens of the Interviewer reply; the server buffers the reply, sends deltas only after it passes the shape check, and stops at the 120-word limit. A reply that stays empty, truncated or rejected after its retry is never streamed: the fallback question is sent instead |
 | `message.completed` | `{ "message": Message }` (shape from API.md) | AI reply finished → applicant input may be enabled again; `message.content` is the final text and is always rendered |
 | `session.ended` | `{ "finish_reason": "completed" \| "time_limit" \| "question_limit" \| "abandoned" \| "failed" }` | Session finished; show the thank-you screen (or the failure screen for `failed`). `failed` = permanent graph failure: the application becomes `failed` and the recruiter can issue a new invite |
 | `error` | `{ "code": "llm_unavailable", "message": "...", "retryable": true }` | Temporary failure; when `retryable` is `true` the UI shows "try again" and calls `POST /sessions/{token}/retry`. If the retry budget is exhausted, the server ends the session with `finish_reason: "failed"` |
@@ -51,7 +51,7 @@ The session stream does **not** send node/score events (applicants never see the
 | `run.started` | null | `{ "session_id": "7c9e6679-…", "nodes": [ {id,type} ], "edges": [ {from,to} ] }` |
 | `node.started` | node | `{ "model": "z-ai/glm-5.3-flash" \| null, "input_summary": "topic 2: State management" }` |
 | `node.completed` | node | `{ "output_summary": "verdict=follow_up", "tokens_in": 820, "tokens_out": 64, "duration_ms": 1430, "cost_usd": 0.00006 }` |
-| `node.failed` | node | `{ "error": "timeout", "will_retry": true }`. For LLM nodes (`planner`, `interviewer`, `judge`, `scorer`, `authenticity`, `fluency`) `error` is one of `timeout` (`context.DeadlineExceeded` on a single attempt; once the transport retries are exhausted the final failure is `llm_unavailable`), `llm_unavailable` (a retryable transport failure or `llm.ErrUnavailable`), `empty_reply` (the interviewer streamed no text), or `llm_error` (any other LLM failure, e.g. a non-retryable upstream status, a decode error, or empty choices); the raw transport/provider detail is never sent, it stays in the server log. Code nodes keep their own validation text. On any node type, `error: "server_restart"` with `will_retry: false` means a server restart interrupted that attempt and boot reconciliation closed it (see *Boot reconciliation* below). (`will_retry` is `true` only for the 1× HTTP retry on the same model; no model fallback in the MVP) |
+| `node.failed` | node | `{ "error": "timeout", "will_retry": true }`. For LLM nodes (`planner`, `interviewer`, `judge`, `scorer`, `authenticity`, `fluency`) `error` is one of `timeout` (`context.DeadlineExceeded` on a single attempt; once the transport retries are exhausted the final failure is `llm_unavailable`), `llm_unavailable` (a retryable transport failure or `llm.ErrUnavailable`), `truncated` (the model stopped at its token limit, `finish_reason: "length"`), `empty_reply` (the interviewer streamed no text), `reply_rejected` (the interviewer's reply failed the reply check: not exactly one question, over ~80 words, or containing internal text), or `llm_error` (any other LLM failure, e.g. a non-retryable upstream status, a decode error, or empty choices); the raw transport/provider detail is never sent, it stays in the server log. Code nodes keep their own validation text. On any node type, `error: "server_restart"` with `will_retry: false` means a server restart interrupted that attempt and boot reconciliation closed it (see *Boot reconciliation* below). (`will_retry` is `true` for the 1× HTTP retry on the same model and for the one retry after `truncated` or `reply_rejected`; no model fallback in the MVP) |
 | `node.skipped` | node | `{ "reason": "run_failed" \| "text_session" }` (the node was not executed because the run ended first, or because `fluency` does not apply to a text session) |
 | `check.passed` | code node (`plan_check`/`guard`/`evidence_check`) or the checked node | `{ "check": "evidence_quotes", "details": {} }` |
 | `check.failed` | code node | `{ "check": "evidence_quotes", "errors": [ { "rubric_key": "frontend_depth", "reason": "quote_not_found", "quote": "..." } ] }` |
@@ -149,7 +149,7 @@ run.failed(error=planner_invalid_after_retries)
 
 ### 6.3 Transport retry and permanent failure
 
-A 1× HTTP retry on the same model emits `node.failed(will_retry=true)` and then a new `node.started` for the same node; it does **not** emit `loop.retry`:
+A retry on the same model emits `node.failed(will_retry=true)` and then a new `node.started` for the same node; it does **not** emit `loop.retry`. Two things use this pair: the 1× HTTP retry, and the one retry after `truncated` (the model stopped at its token limit) or `reply_rejected` (the interviewer's reply failed the reply check):
 
 ```
 node.started(judge, attempt=1) → node.failed(judge, error=timeout, will_retry=true)
@@ -159,10 +159,12 @@ node.started(judge, attempt=2) → node.completed(judge, attempt=2)
 If the transport retry also fails (`will_retry=false`) or a node cannot continue, what happens next depends on the node:
 
 - **`planner` / `interviewer`, model outage.** When the model is unavailable after the transport retry (`llm_unavailable`), the failure does **not** end the run. The session stream sends a retryable `error` (`code: "llm_unavailable"`, `retryable: true`) and the run waits for the applicant's manual retry (`POST /sessions/{token}/retry`), once per failed step; §6.4 shows the sequences. Only a failure of that manual retry ends the run: `node.failed` (and `node.skipped` for downstream machine nodes) → `run.failed`, `session.ended` with `finish_reason: "failed"`, and the application becomes `failed`. No further applicant retry is offered for that step.
+- **`planner` / `scorer` / `authenticity` / `fluency`, `truncated`.** A truncated reply gets the same one retry as a transport retry. If the retry is also truncated, the node follows its existing failure path: `planner` waits for the applicant's manual retry with the session `error` code `llm_unavailable` (as for an outage, §6.4); `scorer` ends the run per *Every other node*; `authenticity` and `fluency` stay advisory and the run still completes (§6.1).
+- **`interviewer`, empty, `truncated` or `reply_rejected` after the retry.** The step does **not** end and the model text is never shown. The interviewer sends the fallback question instead and ends with `node.completed(interviewer)`. The fallback is the active topic's planned question when the plan has one, otherwise the fixed question "Could you tell me more about that, with a concrete example?". An empty reply is still reported as `empty_reply` before the fallback.
 - **`planner` / `interviewer`, any other failure.** No manual retry is offered and the run ends at once, as in §6.2 (`planner_invalid_after_retries`) or when a message or event cannot be stored: `node.failed` (and `node.skipped` for downstream machine nodes) → `run.failed`, `session.ended` with `finish_reason: "failed"`, and the application becomes `failed`.
-- **`judge`.** It is the exception: a gate with the safe default `sufficient`, so a transport outage after the retry does not end the run. The judge emits `node.failed(judge, will_retry=false)` and the run continues exactly as for invalid JSON: `edge.traversed(judge→guard, verdict)` with the default verdict `sufficient` (recorded in `node_events`) and the guard runs. There is no `run.failed`, no `session.ended(failed)`, no applicant `error` event, and no `node.skipped` for the judge's downstream nodes.
-- **`authenticity`.** It is advisory, so a failure after the 1× HTTP retry does not end the run. It emits `node.failed(authenticity, will_retry=false)`, the runner still traverses `authenticity → fluency`, and `run.completed` reports `succeeded`; the application's `authenticity` stays `null`. There is no `run.failed`, no `session.ended(failed)`, no applicant `error` event, and no `node.skipped`.
-- **`fluency`.** It is advisory and voice-only, so a failure after the 1× HTTP retry does not end the run. It emits `node.failed(fluency, will_retry=false)`, the runner still traverses `fluency → recruiter_gate`, and `run.completed` reports `succeeded`; the application's `fluency` stays `null`. There is no `run.failed`, no `session.ended(failed)`, no applicant `error` event, and no `node.skipped`.
+- **`judge`.** It is the exception: a gate with the safe default `sufficient`, so a transport outage, or a reply that is still truncated after its retry, does not end the run. The judge emits `node.failed(judge, will_retry=false)` and the run continues exactly as for invalid JSON: `edge.traversed(judge→guard, verdict)` with the default verdict `sufficient` (recorded in `node_events`) and the guard runs. There is no `run.failed`, no `session.ended(failed)`, no applicant `error` event, and no `node.skipped` for the judge's downstream nodes.
+- **`authenticity`.** It is advisory, so a failure after the retry does not end the run. It emits `node.failed(authenticity, will_retry=false)`, the runner still traverses `authenticity → fluency`, and `run.completed` reports `succeeded`; the application's `authenticity` stays `null`. There is no `run.failed`, no `session.ended(failed)`, no applicant `error` event, and no `node.skipped`.
+- **`fluency`.** It is advisory and voice-only, so a failure after the retry does not end the run. It emits `node.failed(fluency, will_retry=false)`, the runner still traverses `fluency → recruiter_gate`, and `run.completed` reports `succeeded`; the application's `fluency` stays `null`. There is no `run.failed`, no `session.ended(failed)`, no applicant `error` event, and no `node.skipped`.
 - **Every other node.** A failure ends the run immediately: `node.failed` (and `node.skipped` for downstream machine nodes) → `run.failed`, `session.ended` with `finish_reason: "failed"`, and the application becomes `failed`.
 
 ```
@@ -175,13 +177,24 @@ edge.traversed(guard→interviewer, next_topic)
 node.started(interviewer, attempt=1) → message.completed(assistant, question) → node.completed(interviewer, attempt=1)
 ```
 
+A truncated reply uses the same retry pair, then the node's safe path:
+
+```
+node.started(judge, attempt=1) → node.failed(judge, error=truncated, will_retry=true)
+node.started(judge, attempt=2) → node.failed(judge, error=truncated, will_retry=false)
+edge.traversed(judge→guard, verdict)
+
+node.started(interviewer, attempt=1) → node.failed(interviewer, error=truncated, will_retry=true)
+node.started(interviewer, attempt=2) → message.completed(assistant, fallback question) → node.completed(interviewer, attempt=2)
+```
+
 If `evidence_check` still fails on its final allowed attempt (`max_attempts=3`), no further `loop.retry` is emitted: `check.failed` is emitted for that final attempt, the criterion becomes `needs_manual`, `evidence_check` completes, the transitions `evidence_check → authenticity → fluency → recruiter_gate` are emitted, and `run.completed` reports `needs_manual_count > 0`.
 
 The client mock (Day 1) must be able to replay these sequences from fixture files.
 
 ### 6.4 Manual retry (applicant retry of planner or interviewer)
 
-A `planner` or `interviewer` model outage (`llm_unavailable`) after the 1× transport retry does not end the run (§6.3); other failures of these nodes still end it. The session stream sends `error` with `code: "llm_unavailable"`, `retryable: true`; the applicant calls `POST /sessions/{token}/retry` once per failed step. The manual retry emits `loop.retry` (`reason: "llm_unavailable"`, `max_attempts = attempt + <HTTP retry count>`, i.e. 4 with the 1× retry) with `feedback: ""`, and the self-loop `edge.traversed` before the step runs again. Attempt numbers continue from the last attempt the transport layer emitted; they never repeat. If the manual retry fails, the run ends per §6.3 (`run.failed` + `session.ended(failed)`) and no further retry is offered for that step.
+A `planner` model outage (`llm_unavailable`) after the retry, or a planner reply that is still truncated after its retry, does not end the run (§6.3); other failures of the planner still end it. The session stream sends `error` with `code: "llm_unavailable"`, `retryable: true`; the applicant calls `POST /sessions/{token}/retry` once per failed step. An interviewer that is empty, truncated or rejected after its retry does **not** use this path: it sends its fallback question and completes (§6.3). The manual retry emits `loop.retry` (`reason: "llm_unavailable"`, `max_attempts = attempt + <HTTP retry count>`, i.e. 4 with the 1× retry) with `feedback: ""`, and the self-loop `edge.traversed` before the step runs again. Attempt numbers continue from the last attempt the transport layer emitted; they never repeat. If the manual retry fails, the run ends per §6.3 (`run.failed` + `session.ended(failed)`) and no further retry is offered for that step.
 
 Interviewer, with the 1× HTTP retry:
 

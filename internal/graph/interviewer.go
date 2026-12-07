@@ -323,6 +323,7 @@ func (r *Runner) streamInterviewer(ctx context.Context, attempt int, messages []
 	}
 
 	rejectedRetried := false
+	var recordedUsage llm.Usage
 	for {
 		logicalBase = currentAttempt
 		limiter.Reset()
@@ -336,6 +337,10 @@ func (r *Runner) streamInterviewer(ctx context.Context, attempt int, messages []
 		}
 
 		resp, err := r.llm.Stream(ctx, req, onDelta)
+		// A rejected or truncated attempt is still a paid call: keep its usage so
+		// node.completed records what the run actually spent.
+		recordedUsage.PromptTokens += resp.Usage.PromptTokens
+		recordedUsage.CompletionTokens += resp.Usage.CompletionTokens
 		text := limiter.Text()
 
 		var reject error
@@ -358,7 +363,7 @@ func (r *Runner) streamInterviewer(ctx context.Context, attempt int, messages []
 					return streamResult{Attempt: currentAttempt, Model: model, StartedAt: start}, err
 				}
 			}
-			return streamResult{Text: text, Model: model, Attempt: currentAttempt, Usage: resp.Usage, StartedAt: start}, nil
+			return streamResult{Text: text, Model: model, Attempt: currentAttempt, Usage: recordedUsage, StartedAt: start}, nil
 		}
 
 		if rejectedRetried {
@@ -367,7 +372,7 @@ func (r *Runner) streamInterviewer(ctx context.Context, attempt int, messages []
 			if err := r.emitInterviewerDelta(ctx, currentAttempt, messageID, fallback); err != nil {
 				return streamResult{Attempt: currentAttempt, Model: model, StartedAt: start}, err
 			}
-			return streamResult{Text: fallback, Model: model, Attempt: currentAttempt, Usage: resp.Usage, StartedAt: start, Fallback: true}, nil
+			return streamResult{Text: fallback, Model: model, Attempt: currentAttempt, Usage: recordedUsage, StartedAt: start, Fallback: true}, nil
 		}
 
 		rejectedRetried = true

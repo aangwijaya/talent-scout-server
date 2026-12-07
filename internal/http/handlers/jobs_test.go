@@ -6,12 +6,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/aangwijaya/talent-scout-server/internal/config"
 	"github.com/aangwijaya/talent-scout-server/internal/domain"
 	"github.com/aangwijaya/talent-scout-server/internal/http/handlers"
+	"github.com/aangwijaya/talent-scout-server/internal/llm"
 	"github.com/aangwijaya/talent-scout-server/internal/store"
 )
 
@@ -216,5 +218,58 @@ func TestListJobsUsesApplicationCountQuery(t *testing.T) {
 	}
 	if len(got.Items) != 1 || got.Items[0].ApplicationCount != 2 {
 		t.Fatalf("items = %+v, want one job with application_count 2", got.Items)
+	}
+}
+
+// timeoutRecordingClient captures the request timeout so a test can prove the
+// rubric suggester uses its own node timeout, not the shared default.
+type timeoutRecordingClient struct {
+	timeouts []time.Duration
+}
+
+func (c *timeoutRecordingClient) Chat(_ context.Context, req llm.Request) (llm.Response, error) {
+	c.timeouts = append(c.timeouts, req.Timeout)
+	return llm.Response{Content: validSuggestionJSON}, nil
+}
+
+func (c *timeoutRecordingClient) Stream(context.Context, llm.Request, func(string) error) (llm.Response, error) {
+	return llm.Response{}, nil
+}
+
+func TestSuggestRubricUsesItsNodeTimeout(t *testing.T) {
+	tests := []struct {
+		name           string
+		timeoutSeconds int
+		want           time.Duration
+	}{
+		{name: "node timeout", timeoutSeconds: 90, want: 90 * time.Second},
+		{name: "missing uses default", timeoutSeconds: 0, want: 60 * time.Second},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			models := config.ModelsConfig{
+				Default: config.Defaults{Temperature: 0.3, TimeoutSeconds: 60, MaxRetriesOnHTTPError: 1},
+				Nodes: map[string]config.Node{
+					"rubric_suggester": {Model: "deepseek/deepseek-v4.1-flash", MaxTokens: 2000, TimeoutSeconds: tc.timeoutSeconds},
+				},
+				Prices: map[string]config.Price{
+					"deepseek/deepseek-v4.1-flash": {In: 0.045, Out: 0.5},
+				},
+			}
+			client := &timeoutRecordingClient{}
+			h := handlers.NewJobs(jobsConfig(), jobsStore(t), client, models)
+			body := `{"title":"Senior Frontend Engineer","description":"We are hiring a senior frontend engineer with deep Svelte and React experience."}`
+
+			rec := serveBody(h.SuggestRubric, http.MethodPost, "/api/v1/jobs/rubric-suggestion", body, "")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+			}
+			if len(client.timeouts) != 1 {
+				t.Fatalf("Chat calls = %d, want 1", len(client.timeouts))
+			}
+			if client.timeouts[0] != tc.want {
+				t.Errorf("rubric_suggester timeout = %s, want %s", client.timeouts[0], tc.want)
+			}
+		})
 	}
 }

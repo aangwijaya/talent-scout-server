@@ -14,6 +14,8 @@ const (
 	nodeFailedTimeout        = "timeout"
 	nodeFailedLLMUnavailable = "llm_unavailable"
 	nodeFailedEmptyReply     = "empty_reply"
+	nodeFailedTruncated      = "truncated"
+	nodeFailedReplyRejected  = "reply_rejected"
 	nodeFailedLLMError       = "llm_error"
 )
 
@@ -24,6 +26,10 @@ func nodeFailedCode(err error) string {
 		return nodeFailedTimeout
 	case errors.Is(err, errEmptyReply):
 		return nodeFailedEmptyReply
+	case errors.Is(err, llm.ErrTruncated):
+		return nodeFailedTruncated
+	case errors.Is(err, errReplyShape):
+		return nodeFailedReplyRejected
 	case errors.Is(err, llm.ErrUnavailable):
 		return nodeFailedLLMUnavailable
 	}

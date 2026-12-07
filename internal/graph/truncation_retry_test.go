@@ -101,6 +101,9 @@ func TestRunnerRetriesTruncatedNodeOnce(t *testing.T) {
 			if !failed.WillRetry {
 				t.Errorf("%s node.failed will_retry = false, want true for the truncation retry", nodeID)
 			}
+			if failed.Error != "truncated" {
+				t.Errorf("%s node.failed error = %q, want truncated", nodeID, failed.Error)
+			}
 		})
 	}
 }

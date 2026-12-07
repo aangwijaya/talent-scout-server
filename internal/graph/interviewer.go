@@ -17,11 +17,81 @@ import (
 // the text that was streamed, so message.completed and the transcript agree.
 const maxInterviewerWords = 120
 
+// maxInterviewerReplyWords is the reply-check ceiling the prompt asks for. A
+// reply over it is retried, then replaced by the fallback question.
+const maxInterviewerReplyWords = 80
+
+// fallbackInterviewerQuestion keeps the interview moving when both the reply
+// and its retry fail the check and the topic has no planned question.
+const fallbackInterviewerQuestion = "Could you tell me more about that, with a concrete example?"
+
+// interviewerReplyMarkers are internal model text that must never reach the
+// applicant. Keep this list in one place; checkInterviewerReply applies all of
+// them and TestInterviewerReplyCheckRejectsInternalMarkers pins every entry.
+var interviewerReplyMarkers = []string{
+	"judge",
+	"feedback",
+	"draft:",
+	"question mark",
+	"rubric",
+	"follow-up:",
+}
+
 var (
 	errWordLimit    = errors.New("interviewer word limit reached")
 	errQuestionDone = errors.New("interviewer first question complete")
 	errEmptyReply   = errors.New("empty interviewer reply")
+	errReplyShape   = errors.New("interviewer reply failed the shape check")
 )
+
+// checkInterviewerReply is the deterministic gate between the model's streamed
+// reply and the applicant. It rejects empty replies, anything that is not
+// exactly one question, over-long replies, and any internal marker.
+func checkInterviewerReply(reply string) error {
+	trimmed := strings.TrimSpace(reply)
+	if trimmed == "" {
+		return errEmptyReply
+	}
+	if strings.Count(trimmed, "?") != 1 {
+		return fmt.Errorf("%w: want exactly one question mark", errReplyShape)
+	}
+	if len(strings.Fields(trimmed)) > maxInterviewerReplyWords {
+		return fmt.Errorf("%w: over %d words", errReplyShape, maxInterviewerReplyWords)
+	}
+	lower := strings.ToLower(trimmed)
+	for _, marker := range interviewerReplyMarkers {
+		if strings.Contains(lower, marker) {
+			return fmt.Errorf("%w: contains %q", errReplyShape, marker)
+		}
+	}
+	for _, line := range strings.Split(trimmed, "\n") {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "ask ") {
+			return fmt.Errorf("%w: line starts with Ask", errReplyShape)
+		}
+	}
+	return nil
+}
+
+// interviewerFallback prefers the topic's planned question, which the planner
+// already wrote for this topic, and falls back to a fixed open question. The
+// seed question is planner output derived from the untrusted CV, so it must
+// pass the same reply check as a model reply before it is sent; a seed that
+// fails the check is replaced by the fixed question.
+func interviewerFallback(topic domain.Topic) string {
+	question := strings.TrimSpace(topic.SeedQuestion)
+	if question != "" && checkInterviewerReply(question) == nil {
+		return question
+	}
+	return fallbackInterviewerQuestion
+}
+
+// interviewerSummary records a fallback question distinctly from a model reply.
+func interviewerSummary(res streamResult) string {
+	if res.Fallback {
+		return "fallback question"
+	}
+	return summarize(res.Text, 80)
+}
 
 // interviewerUser builds the interviewer's user message. The planner wrote the
 // active topic after reading the applicant's CV, so the topic fields are
@@ -202,13 +272,15 @@ type streamResult struct {
 	Attempt   int
 	Usage     llm.Usage
 	StartedAt time.Time
+	Fallback  bool
 }
 
-// streamInterviewer runs one streaming interviewer attempt with the same
-// transport-retry choreography as RunLLMNode, but treats truncation, the
-// 120-word stop and the first question mark as a finished reply (the deltas
-// already sent are real text).
-func (r *Runner) streamInterviewer(ctx context.Context, attempt int, messages []llm.Message, inputSummary, messageID string, limiter *wordLimiter) (streamResult, error) {
+// streamInterviewer runs the streaming interviewer. The reply is buffered: no
+// message.delta reaches the applicant until it passes checkInterviewerReply. A
+// truncated or rejected reply is retried once, then replaced by the fallback.
+// Transport retries keep the usual node.failed(will_retry=true)/node.started
+// pair and also discard the buffered text.
+func (r *Runner) streamInterviewer(ctx context.Context, attempt int, messages []llm.Message, inputSummary, messageID, fallback string) (streamResult, error) {
 	if job, err := r.interviewerJob(ctx); err == nil {
 		messages = withRoleContext(messages, job)
 	}
@@ -223,7 +295,7 @@ func (r *Runner) streamInterviewer(ctx context.Context, attempt int, messages []
 		Temperature: r.models.Temperature("interviewer"),
 		MaxTokens:   node.MaxTokens,
 		Stream:      true,
-		Timeout:     r.models.Timeout(),
+		Timeout:     r.models.TimeoutFor("interviewer"),
 		MaxRetries:  r.models.MaxRetries(),
 	}
 	if node.Reasoning != nil {
@@ -232,14 +304,21 @@ func (r *Runner) streamInterviewer(ctx context.Context, attempt int, messages []
 
 	model := node.Model
 	currentAttempt := attempt
+	logicalBase := attempt
 	start := time.Now()
+	limiter := newWordLimiter(maxInterviewerWords)
+	var chunks []string
 	req.OnRetry = func(failedAttempt int, err error) {
-		failed := attempt + failedAttempt - 1
+		if ctx.Err() != nil {
+			return
+		}
+		failed := logicalBase + failedAttempt - 1
 		r.logNodeFailed("interviewer", failed, err)
 		_ = r.emitNodeFailed(ctx, "interviewer", failed, &model, nodeFailedCode(err), true)
 		currentAttempt = failed + 1
 		start = time.Now()
 		limiter.Reset()
+		chunks = nil
 		_ = r.emitNodeStarted(ctx, "interviewer", currentAttempt, &model, inputSummary)
 	}
 
@@ -247,33 +326,89 @@ func (r *Runner) streamInterviewer(ctx context.Context, attempt int, messages []
 		return streamResult{Attempt: currentAttempt, Model: model, StartedAt: start}, err
 	}
 
-	onDelta := func(delta string) error {
-		out, stopErr := limiter.Add(delta)
-		if out != "" {
-			if _, err := r.bus.Emit(ctx, r.runID, Event{
-				NodeID:  domain.StrPtr("interviewer"),
-				Attempt: domain.IntPtr(currentAttempt),
-				Type:    EventMessageDelta,
-				Payload: MessageDelta{MessageID: messageID, Delta: out},
-			}); err != nil {
-				return err
+	rejectedRetried := false
+	var recordedUsage llm.Usage
+	for {
+		logicalBase = currentAttempt
+		limiter.Reset()
+		chunks = nil
+		onDelta := func(delta string) error {
+			out, stopErr := limiter.Add(delta)
+			if out != "" {
+				chunks = append(chunks, out)
 			}
+			return stopErr
 		}
-		return stopErr
-	}
 
-	resp, err := r.llm.Stream(ctx, req, onDelta)
-	if err != nil && !errors.Is(err, errWordLimit) && !errors.Is(err, errQuestionDone) && !errors.Is(err, llm.ErrTruncated) {
-		r.logNodeFailed("interviewer", currentAttempt, err)
-		_ = r.emitNodeFailed(ctx, "interviewer", currentAttempt, &model, nodeFailedCode(err), false)
-		return streamResult{Attempt: currentAttempt, Model: model, StartedAt: start}, err
-	}
+		resp, err := r.llm.Stream(ctx, req, onDelta)
+		// A rejected or truncated attempt is still a paid call: keep its usage so
+		// node.completed records what the run actually spent.
+		recordedUsage.PromptTokens += resp.Usage.PromptTokens
+		recordedUsage.CompletionTokens += resp.Usage.CompletionTokens
+		text := limiter.Text()
 
-	text := limiter.Text()
-	if strings.TrimSpace(text) == "" {
-		r.logNodeFailed("interviewer", currentAttempt, errEmptyReply)
-		_ = r.emitNodeFailed(ctx, "interviewer", currentAttempt, &model, nodeFailedCode(errEmptyReply), false)
-		return streamResult{Attempt: currentAttempt, Model: model, StartedAt: start}, errEmptyReply
+		var reject error
+		switch {
+		case errors.Is(err, llm.ErrTruncated):
+			reject = llm.ErrTruncated
+		case err != nil && !errors.Is(err, errWordLimit) && !errors.Is(err, errQuestionDone):
+			// A real transport/config failure is terminal here; the session
+			// retry path owns it. The terminal event must survive a cancelled
+			// parent, as the non-streaming runner's failure does.
+			r.logNodeFailed("interviewer", currentAttempt, err)
+			emitCtx, cancel := terminalContext(ctx)
+			_ = r.emitNodeFailed(emitCtx, "interviewer", currentAttempt, &model, nodeFailedCode(err), false)
+			cancel()
+			return streamResult{Attempt: currentAttempt, Model: model, StartedAt: start}, err
+		default:
+			reject = checkInterviewerReply(text)
+		}
+
+		if reject == nil {
+			for _, chunk := range chunks {
+				if err := r.emitInterviewerDelta(ctx, currentAttempt, messageID, chunk); err != nil {
+					return streamResult{Attempt: currentAttempt, Model: model, StartedAt: start}, err
+				}
+			}
+			return streamResult{Text: text, Model: model, Attempt: currentAttempt, Usage: recordedUsage, StartedAt: start}, nil
+		}
+
+		if rejectedRetried {
+			// The retry also failed: use the planned question (or the fixed
+			// fallback) and complete the node instead of showing the model text.
+			if err := r.emitInterviewerDelta(ctx, currentAttempt, messageID, fallback); err != nil {
+				return streamResult{Attempt: currentAttempt, Model: model, StartedAt: start}, err
+			}
+			return streamResult{Text: fallback, Model: model, Attempt: currentAttempt, Usage: recordedUsage, StartedAt: start, Fallback: true}, nil
+		}
+
+		// A cancelled parent (an external finish or shutdown) is not retrying:
+		// emitting node.failed(will_retry=true) and a new node.started would leave
+		// a retry pair for a turn that will never run. Close this attempt with a
+		// terminal failure through a detached context, as runLLMNodeWithSummary does.
+		if ctx.Err() != nil {
+			r.logNodeFailed("interviewer", currentAttempt, reject)
+			emitCtx, cancel := terminalContext(ctx)
+			_ = r.emitNodeFailed(emitCtx, "interviewer", currentAttempt, &model, nodeFailedCode(reject), false)
+			cancel()
+			return streamResult{Attempt: currentAttempt, Model: model, StartedAt: start}, reject
+		}
+
+		rejectedRetried = true
+		r.logNodeFailed("interviewer", currentAttempt, reject)
+		_ = r.emitNodeFailed(ctx, "interviewer", currentAttempt, &model, nodeFailedCode(reject), true)
+		currentAttempt++
+		start = time.Now()
+		_ = r.emitNodeStarted(ctx, "interviewer", currentAttempt, &model, inputSummary)
 	}
-	return streamResult{Text: text, Model: model, Attempt: currentAttempt, Usage: resp.Usage, StartedAt: start}, nil
+}
+
+func (r *Runner) emitInterviewerDelta(ctx context.Context, attempt int, messageID, delta string) error {
+	_, err := r.bus.Emit(ctx, r.runID, Event{
+		NodeID:  domain.StrPtr("interviewer"),
+		Attempt: domain.IntPtr(attempt),
+		Type:    EventMessageDelta,
+		Payload: MessageDelta{MessageID: messageID, Delta: delta},
+	})
+	return err
 }

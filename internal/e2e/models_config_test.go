@@ -52,6 +52,19 @@ func TestTranscriberModelAndPriceComeFromConfig(t *testing.T) {
 	}
 }
 
+// The live HTTP client must outlast every node's own timeout, or it would cut a
+// call the runner still allows (scorer is the longest at 180 s since server#119).
+func TestLiveClientTimeoutCoversEveryNode(t *testing.T) {
+	models, err := config.LoadModels(filepath.Join(repoRoot(), "config", "models.yaml"))
+	if err != nil {
+		t.Fatalf("load models: %v", err)
+	}
+	required := maxNodeTimeout(models) + liveLLMClientMargin
+	if liveLLMClientTimeout < required {
+		t.Errorf("liveLLMClientTimeout = %s, want >= %s (longest node timeout + %s margin)", liveLLMClientTimeout, required, liveLLMClientMargin)
+	}
+}
+
 func TestJudgeAndScorerHaveRoomForReasoning(t *testing.T) {
 	models, err := config.LoadModels(filepath.Join(repoRoot(), "config", "models.yaml"))
 	if err != nil {

@@ -16,7 +16,10 @@ import (
 // initial attempt + 2 retries).
 const maxScorerAttempts = 3
 
-const unscorableRationale = "No applicant answer covered this criterion."
+const (
+	notAskedRationale = "Not covered in the interview."
+	noAnswerRationale = "No applicant answer covered this criterion."
+)
 
 // parseScorerOutput parses the scorer's JSON reply.
 func parseScorerOutput(content string) (ScorerOutput, error) {
@@ -138,36 +141,82 @@ func scorerResponseFormat() *llm.ResponseFormat {
 	}
 }
 
+// askedRubricKeys returns the rubric keys of topics in which the interviewer has
+// asked at least one question. A question is an assistant message attached to a
+// topic; the plan's rubric_keys say which criteria that topic asks about.
+func askedRubricKeys(topics []domain.Topic, messages []domain.Message) map[string]struct{} {
+	askedTopics := make(map[string]struct{})
+	for _, message := range messages {
+		if message.Role != domain.MessageRoleAssistant || message.TopicID == nil {
+			continue
+		}
+		askedTopics[*message.TopicID] = struct{}{}
+	}
+
+	asked := make(map[string]struct{})
+	for _, topic := range topics {
+		if _, ok := askedTopics[topic.ID]; !ok {
+			continue
+		}
+		for _, key := range topic.RubricKeys {
+			asked[key] = struct{}{}
+		}
+	}
+	return asked
+}
+
+// unaskedRubricKeys returns the rubric criteria that no asked topic covers. The
+// guard uses it to reserve question budget for topics that still have to ask
+// about them.
+func unaskedRubricKeys(rubric []domain.RubricCriterion, topics []domain.Topic, messages []domain.Message) []string {
+	asked := askedRubricKeys(topics, messages)
+	var unasked []string
+	for _, criterion := range rubric {
+		if _, ok := asked[criterion.Key]; !ok {
+			unasked = append(unasked, criterion.Key)
+		}
+	}
+	return unasked
+}
+
 // splitScorable reports which rubric criteria have at least one topic with an
 // applicant answer. Criteria whose topics have no answer can never produce a
 // valid evidence quote, so they are marked needs_manual without an LLM retry.
-func splitScorable(rubric []domain.RubricCriterion, topics []domain.Topic, messages []domain.Message) (scorable []domain.RubricCriterion, scorableKeys []string, unscorable map[string]struct{}) {
+// The reason distinguishes a criterion the interview never asked about from one
+// it asked about but whose topic has no answer.
+func splitScorable(rubric []domain.RubricCriterion, topics []domain.Topic, messages []domain.Message) (scorable []domain.RubricCriterion, scorableKeys []string, needsManual map[string]string) {
+	asked := askedRubricKeys(topics, messages)
+
 	answeredTopics := make(map[string]struct{})
 	for _, message := range messages {
 		if message.Role == domain.MessageRoleApplicant && message.TopicID != nil {
 			answeredTopics[*message.TopicID] = struct{}{}
 		}
 	}
-	covered := make(map[string]struct{})
+	answered := make(map[string]struct{})
 	for _, topic := range topics {
-		if _, answered := answeredTopics[topic.ID]; !answered {
+		if _, ok := answeredTopics[topic.ID]; !ok {
 			continue
 		}
 		for _, key := range topic.RubricKeys {
-			covered[key] = struct{}{}
+			answered[key] = struct{}{}
 		}
 	}
 
-	unscorable = make(map[string]struct{})
+	needsManual = make(map[string]string)
 	for _, criterion := range rubric {
-		if _, ok := covered[criterion.Key]; ok {
+		if _, ok := answered[criterion.Key]; ok {
 			scorable = append(scorable, criterion)
 			scorableKeys = append(scorableKeys, criterion.Key)
 			continue
 		}
-		unscorable[criterion.Key] = struct{}{}
+		if _, ok := asked[criterion.Key]; !ok {
+			needsManual[criterion.Key] = notAskedRationale
+			continue
+		}
+		needsManual[criterion.Key] = noAnswerRationale
 	}
-	return scorable, scorableKeys, unscorable
+	return scorable, scorableKeys, needsManual
 }
 
 // runScoring scores every rubric criterion after the interview ends, retries
@@ -192,7 +241,7 @@ func (m *SessionManager) runScoring(ctx context.Context, sess domain.Session, st
 	}
 
 	aliases := newAliasTable(messages)
-	scorable, scorableKeys, unscorable := splitScorable(job.Rubric, topics, messages)
+	scorable, scorableKeys, needsManualReasons := splitScorable(job.Rubric, topics, messages)
 	byKey := make(map[string]domain.RubricCriterion, len(scorable))
 	for _, criterion := range scorable {
 		byKey[criterion.Key] = criterion
@@ -203,9 +252,14 @@ func (m *SessionManager) runScoring(ctx context.Context, sess domain.Session, st
 	validEvidence := make(map[string][]domain.ScoreEvidence)
 	pending := append([]string(nil), scorableKeys...)
 	feedback := ""
+	// attempt is the node attempt number, continuing from whatever the runner
+	// emitted. evidenceRound counts only evidence_check rounds: a truncation or
+	// transport retry advances the attempt number but never spends an evidence
+	// round, so the 3-round budget stays intact.
 	attempt := 1
+	evidenceRound := 1
 
-	for attempt <= maxScorerAttempts && len(scorableKeys) > 0 {
+	for evidenceRound <= maxScorerAttempts && len(scorableKeys) > 0 {
 		criteria := make([]domain.RubricCriterion, 0, len(pending))
 		for _, key := range pending {
 			if criterion, ok := byKey[key]; ok {
@@ -214,13 +268,17 @@ func (m *SessionManager) runScoring(ctx context.Context, sess domain.Session, st
 		}
 
 		st.executed["scorer"] = true
-		resp, _, err := st.runner.runLLMNode(ctx, "scorer", attempt, llm.Request{
+		resp, emitted, err := st.runner.runLLMNode(ctx, "scorer", attempt, llm.Request{
 			Messages:       scorerMessages(job, topics, messages, aliases, criteria, feedback),
 			ResponseFormat: scorerResponseFormat(),
 		}, "rubric and transcript", nil)
 		if err != nil {
 			return err
 		}
+		// Continue from the attempt the runner actually emitted: a truncation
+		// retry advances it inside runLLMNode, and reusing the loop attempt would
+		// emit node.started(scorer, attempt=2) a second time.
+		attempt = emitted
 
 		output, parseErr := parseScorerOutput(resp.Content)
 		for _, key := range pending {
@@ -285,7 +343,7 @@ func (m *SessionManager) runScoring(ctx context.Context, sess domain.Session, st
 		if err := st.runner.EmitCheckFailed(ctx, "evidence_check", attempt, evidenceCheckName, checkErrors); err != nil {
 			return err
 		}
-		if attempt == maxScorerAttempts {
+		if evidenceRound == maxScorerAttempts {
 			break
 		}
 
@@ -294,13 +352,19 @@ func (m *SessionManager) runScoring(ctx context.Context, sess domain.Session, st
 		if parseErr != nil {
 			feedback = "scorer reply was not valid JSON: " + parseErr.Error() + "\n" + feedback
 		}
-		if err := st.runner.EmitLoopRetry(ctx, "scorer", attempt+1, maxScorerAttempts, evidenceCheckReason, feedback); err != nil {
+		evidenceRound++
+		nextAttempt := attempt + 1
+		// max_attempts is the attempt number of the last evidence round the
+		// budget still allows, so it grows when a truncation/transport retry
+		// pushed the attempt number forward (the planner rule in EVENTS.md §4).
+		maxAttempts := nextAttempt + (maxScorerAttempts - evidenceRound)
+		if err := st.runner.EmitLoopRetry(ctx, "scorer", nextAttempt, maxAttempts, evidenceCheckReason, feedback); err != nil {
 			return err
 		}
 		if err := st.runner.EmitEdge(ctx, "evidence_check", "scorer", "retry"); err != nil {
 			return err
 		}
-		attempt++
+		attempt = nextAttempt
 	}
 
 	if len(scorableKeys) == 0 {
@@ -324,8 +388,8 @@ func (m *SessionManager) runScoring(ctx context.Context, sess domain.Session, st
 	needsManual := 0
 	for _, criterion := range job.Rubric {
 		score := domain.Score{ApplicationID: app.ID, RubricKey: criterion.Key}
-		if _, noAnswer := unscorable[criterion.Key]; noAnswer {
-			score.Rationale = unscorableRationale
+		if reason, manual := needsManualReasons[criterion.Key]; manual {
+			score.Rationale = reason
 			score.Evidence = []domain.ScoreEvidence{}
 			score.Status = domain.ScoreStatusNeedsManual
 			score.Attempts = 1

@@ -21,11 +21,19 @@ as soon as the prompt grows.
   the job description, rubric text, or a new output field raises reasoning use
   even when the JSON shape did not change.
 - A cap only costs what is actually generated, so do not shave it to save money.
-- Current floors (live gates on 2026-11-20): planner `6000`, interviewer `4000`,
-  judge `2400`, scorer `8000`, authenticity `2000`, rubric_suggester `3000`.
+- Current floors (set by the human on 2026-12-06, server#119): planner `16000`,
+  interviewer `8000`, judge `8000`, scorer `24000`, authenticity `6000`,
+  fluency `6000`, rubric_suggester `8000`. Running out of tokens must never end
+  an interview or show a partial reply, so do not lower these without a human
+  decision and a live gate.
   They are enforced by `scripts/llm_gate_checks_test.go`, which fails on a lower
   cap, on an LLM node missing from its floor table, and on an interviewer that
   stops streaming or loses `reasoning: { effort: low }`.
+- A bigger cap needs wall-clock room: set the node's optional
+  `timeout_seconds` in `config/models.yaml`. The shared default stays 60 s; the
+  runner and the interviewer use the node's value when it is set (planner 120,
+  judge 90, scorer 180, rubric_suggester 90). `ModelsConfig.TimeoutFor(node)`
+  is the one accessor; do not read `Timeout()` for a node.
 - The live harness (`nodeFromRequest` and `reportLLMCalls`, with
   `truncationProblems` in `internal/e2e/llm_calls.go`) labels every prompt in
   `internal/prompts` (including `rubric_suggester`) and checks every labeled

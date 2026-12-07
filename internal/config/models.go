@@ -35,11 +35,12 @@ type Defaults struct {
 
 // Node is the model config for a single graph node (planner, interviewer, …).
 type Node struct {
-	Model       string           `yaml:"model"`
-	Temperature *float64         `yaml:"temperature"`
-	MaxTokens   int              `yaml:"max_tokens"`
-	Stream      bool             `yaml:"stream"`
-	Reasoning   *ReasoningConfig `yaml:"reasoning"`
+	Model          string           `yaml:"model"`
+	Temperature    *float64         `yaml:"temperature"`
+	MaxTokens      int              `yaml:"max_tokens"`
+	Stream         bool             `yaml:"stream"`
+	TimeoutSeconds int              `yaml:"timeout_seconds"`
+	Reasoning      *ReasoningConfig `yaml:"reasoning"`
 }
 
 // ReasoningConfig is passed through to the model as the `reasoning` field.
@@ -123,6 +124,15 @@ func (c ModelsConfig) Timeout() time.Duration {
 		return 30 * time.Second
 	}
 	return time.Duration(c.Default.TimeoutSeconds) * time.Second
+}
+
+// TimeoutFor returns the node's timeout_seconds when set, otherwise the shared
+// default. Bigger per-node caps need more wall-clock time than the shared 60 s.
+func (c ModelsConfig) TimeoutFor(nodeID string) time.Duration {
+	if node, ok := c.Nodes[nodeID]; ok && node.TimeoutSeconds > 0 {
+		return time.Duration(node.TimeoutSeconds) * time.Second
+	}
+	return c.Timeout()
 }
 
 // MaxRetries returns the shared HTTP retry count (retries after the first

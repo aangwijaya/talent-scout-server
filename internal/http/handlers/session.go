@@ -276,7 +276,27 @@ func (h *Sessions) UploadAudio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := h.transcriber.Transcribe(r.Context(), audio, mediaType)
+	app, err := h.store.GetApplication(r.Context(), sess.ApplicationID)
+	if err != nil {
+		apierror.Write(w, http.StatusInternalServerError, apierror.CodeInternalError, "could not load the application", nil)
+		return
+	}
+	job, err := h.store.GetJob(r.Context(), app.JobID)
+	if err != nil {
+		apierror.Write(w, http.StatusInternalServerError, apierror.CodeInternalError, "could not load the job", nil)
+		return
+	}
+
+	options := transcribe.Options{
+		Language:   transcribe.LanguageEnglish,
+		Vocabulary: transcribe.JobVocabulary(job),
+	}
+	var result transcribe.Result
+	if hinted, ok := h.transcriber.(transcribe.OptionsTranscriber); ok {
+		result, err = hinted.TranscribeWithOptions(r.Context(), audio, mediaType, options)
+	} else {
+		result, err = h.transcriber.Transcribe(r.Context(), audio, mediaType)
+	}
 	if err != nil {
 		slog.Default().Error("transcription failed", "session_id", sess.ID, "error", err)
 		apierror.Write(w, http.StatusBadGateway, apierror.CodeTranscriptionUnavailable, "transcription is temporarily unavailable", nil)

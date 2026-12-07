@@ -33,6 +33,27 @@ import (
 	"github.com/aangwijaya/talent-scout-server/internal/store"
 )
 
+const (
+	// liveLLMClientTimeout bounds a single HTTP call in a live run. It must stay
+	// above the largest per-node timeout in config/models.yaml plus a margin, or
+	// the client would cut a call the runner still allows. The per-node
+	// timeouts caught up with the bigger caps in server#119.
+	liveLLMClientTimeout = 4 * time.Minute
+	liveLLMClientMargin  = 30 * time.Second
+)
+
+// maxNodeTimeout returns the longest timeout any node may use, including the
+// shared default for nodes without an override.
+func maxNodeTimeout(models config.ModelsConfig) time.Duration {
+	longest := models.Timeout()
+	for id := range models.Nodes {
+		if timeout := models.TimeoutFor(id); timeout > longest {
+			longest = timeout
+		}
+	}
+	return longest
+}
+
 // defaultAnswers are substantive, made-up answers that cover all four rubric
 // criteria of the seed job. The runner reads them in order.
 var defaultAnswers = []string{

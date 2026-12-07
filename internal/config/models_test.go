@@ -82,6 +82,33 @@ func TestLoadModels(t *testing.T) {
 	}
 }
 
+func TestLoadModelsParsesPerNodeTimeout(t *testing.T) {
+	mc, err := LoadModels(writeModels(t, `
+default: { temperature: 0.3, timeout_seconds: 60, max_retries_on_http_error: 1 }
+nodes:
+  planner:     { model: m, max_tokens: 800 }
+  judge:       { model: m, max_tokens: 200, timeout_seconds: 90 }
+  scorer:      { model: m, max_tokens: 1200, timeout_seconds: 180 }
+prices:
+  m: { in: 0.1, out: 0.2 }
+`))
+	if err != nil {
+		t.Fatalf("LoadModels: %v", err)
+	}
+	for node, want := range map[string]time.Duration{
+		"planner": 60 * time.Second,
+		"judge":   90 * time.Second,
+		"scorer":  180 * time.Second,
+	} {
+		if got := mc.TimeoutFor(node); got != want {
+			t.Errorf("TimeoutFor(%s) = %s, want %s", node, got, want)
+		}
+	}
+	if got := mc.Timeout(); got != 60*time.Second {
+		t.Errorf("Timeout() = %s, want the shared 60s", got)
+	}
+}
+
 func TestLoadModelsParsesReasoning(t *testing.T) {
 	mc, err := LoadModels(writeModels(t, `
 default: { temperature: 0.3, timeout_seconds: 30, max_retries_on_http_error: 1 }

@@ -23,6 +23,30 @@ Rules:
 
 ## Entries
 
+### 2026-12-07 — #121 Transcription needs the interview language and the job's terms
+- **Context:** A voice interview for Senior Frontend Engineer was scored from a transcript that mis-heard "SvelteKit" as "spell kit", "searchParams" as "search farm" and "page" as "patch"; one English answer was even detected as `id`.
+- **Problem:** `Groq.Transcribe` sent no `language` and only the fixed disfluency prompt, so the provider guessed both the language and the technical spellings.
+- **Cause:** The transcription hints were left at provider defaults even though the session already knows the job and the interview language.
+- **Lesson:** Make `language` an explicit per-call parameter (pass `en` today) and seed the Whisper prompt with the job's technical terms extracted in code (inner capitals, dots, digits, a known-tech list), deduplicated and capped below the 224-token prompt limit, keeping the disfluency prefix first. Build title/rubric terms before description terms so they survive the cap even with a long description.
+- **Follow-up:** tests in `internal/transcribe/groq_test.go` (language field, prompt prefix/terms/cap, fake options) and `internal/http/handlers/session_test.go` (handler passes the job vocabulary)
+- **Repeated?:** first time
+
+### 2026-12-07 — #120 Coverage is a code decision, and the guard must reserve questions for it
+- **Context:** An interview could end before the last topic that covered a rubric criterion, yet the scorer still produced a low score for it from incidental evidence elsewhere. The planner also only needed to cover every criterion with a topic, not to reach every topic.
+- **Problem:** The scorer was the only place that decided whether a criterion was covered, and the guard reserved question budget per remaining topic, not per criterion that had not been asked about. A duplicate/earlier topic could consume the last questions while an unasked criterion's topic was still pending.
+- **Cause:** "Covered" meant "there is an applicant answer in a topic with that key", and topic ordering was chosen purely by position; nothing tied the question budget to criteria that had no asked question yet.
+- **Lesson:** Compute asked criteria in code from topics that have at least one assistant question (`askedRubricKeys`). A never-asked criterion is `needs_manual` with a "Not covered in the interview." reason and never enters the scorer prompt; an asked-but-unanswered one keeps the no-answer reason and still skips the scorer. The guard drops a follow-up when the remaining question budget is needed for unasked criteria, and `activateNextTopic` prefers a pending topic that covers an unasked criterion. Pass the unasked count from `runGuard` and pin the wiring with an integration test where the judge asks for a follow-up; a `DecideGuard` unit test alone cannot catch a zero count at the call site. Do not fold the interviewer fallback's one-`?` reply check into `plan_check`: planner seed questions are often imperative, so rejecting them there fails the planner after its retries.
+- **Follow-up:** tests in `internal/graph/coverage_test.go` (including the end-to-end follow-up reservation), `guard_test.go`, `scorer_no_answer_test.go`; `TestStreamInterviewerUsesNodeTimeout` pins the interviewer node timeout
+- **Repeated?:** first time
+
+### 2026-12-06 — #119 Truncation and leaked reply shapes are handled in code, not only by caps
+- **Context:** A live voice interview ended after one answer: the judge hit `finish_reason=length` and the run failed; earlier in the same session the applicant saw the judge's feedback, instructions and a "Draft:" question because the interviewer forwarded a truncated stream.
+- **Problem:** `ErrTruncated` was treated as a non-retryable terminal error everywhere: the judge failed the run (`ErrUnavailable` was the only defaulted error), the interviewer kept the partial text it had already streamed, and the graph/session retry paths only recognised `ErrUnavailable`. Caps were also below what the reasoning model plus a long voice answer needs.
+- **Cause:** Truncation was modelled as "never retry/never show", but the product rule is "an interview must never end or leak internal text because a model ran out of tokens"; a bigger cap reduces the chance but cannot make it impossible.
+- **Lesson:** Handle `finish_reason=length` in code at both ends: retry it once at the node runner (judge then defaults, planner follows the `ErrUnavailable` manual-retry path, advisory nodes keep going), and for the streaming interviewer buffer the reply and validate it (one `?`, ≤80 words, no internal markers) before emitting any `message.delta`; a second failure uses the topic's planned question as a fallback. Size caps for the product (never truncate) with per-node `timeout_seconds` for the wall-clock room, and keep the marker list in one tested place.
+- **Follow-up:** tests in `internal/graph/truncation_retry_test.go`, `internal/graph/interviewer_test.go`, `internal/graph/session_test.go`, `internal/graph/graph_test.go`, `internal/config/models_test.go`; floors in `scripts/llm_gate_checks_test.go` and `.opencode/skills/llm-node-changes`
+- **Repeated?:** same family as the 2026-11-20 #79/#81 cap entries, but this one adds the deterministic code handling that caps cannot provide
+
 ### 2026-11-22 — #96 A live gate with a hand-picked node list misses new nodes
 - **Context:** Verifying server PR #95 found the live truncation gate checked only planner, judge, scorer and authenticity. The interviewer was labeled but never checked, and `rubric_suggester` was not labeled at all.
 - **Problem:** A guard-stopped interviewer stream can still end `finish_reason=length`, so it needs a different check; `rubric_suggester` was invisible because its prompt had no marker.

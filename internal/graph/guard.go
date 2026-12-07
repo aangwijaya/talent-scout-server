@@ -23,8 +23,8 @@ const (
 )
 
 // GuardInput is the deterministic guard's input: the judge verdict plus the
-// session counters/timers and how many topics are still pending. It never calls
-// the LLM.
+// session counters/timers, how many topics are still pending, and how many
+// rubric criteria have no asked question yet. It never calls the LLM.
 type GuardInput struct {
 	Verdict         JudgeVerdict
 	FollowUpCount   int
@@ -32,6 +32,7 @@ type GuardInput struct {
 	StartedAt       *time.Time
 	Now             time.Time
 	RemainingTopics int
+	UnaskedCriteria int
 	MaxFollowUps    int
 	MaxQuestions    int
 	MaxMinutes      int
@@ -46,7 +47,8 @@ type GuardDecision struct {
 // DecideGuard applies the loop limits: max 2 follow-ups per topic, max 15
 // questions and max 15 minutes per session (configurable). A follow-up is
 // dropped when the remaining question/time budget could no longer cover every
-// remaining topic, so a late topic is not lost to follow-up questions.
+// remaining topic, or when the remaining questions are needed to ask about
+// criteria the interview has not covered yet.
 func DecideGuard(in GuardInput) GuardDecision {
 	maxFollowUps := in.MaxFollowUps
 	if maxFollowUps <= 0 {
@@ -80,7 +82,11 @@ func DecideGuard(in GuardInput) GuardDecision {
 		return GuardDecision{Action: GuardFinish, FinishReason: domain.FinishReasonQuestionLimit}
 	}
 
-	if in.Verdict.Verdict == JudgeVerdictFollowUp && in.FollowUpCount < maxFollowUps {
+	// Reserve the remaining questions for topics that still have to ask about an
+	// unasked criterion. If the budget equals (or is below) that count, a
+	// follow-up would spend a question the interview needs for coverage.
+	reserveForUnasked := in.UnaskedCriteria > 0 && maxQuestions-in.QuestionCount <= in.UnaskedCriteria
+	if in.Verdict.Verdict == JudgeVerdictFollowUp && in.FollowUpCount < maxFollowUps && !reserveForUnasked {
 		if guardCanFit(in, remaining+1, maxQuestions, maxMinutes) {
 			return GuardDecision{Action: GuardFollowUp}
 		}

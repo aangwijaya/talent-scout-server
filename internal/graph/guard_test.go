@@ -20,6 +20,7 @@ func TestDecideGuard(t *testing.T) {
 		questions    int
 		elapsedMin   int
 		remaining    int
+		unasked      int
 		startedAt    *time.Time
 		maxQuestions int
 		maxMinutes   int
@@ -87,6 +88,10 @@ func TestDecideGuard(t *testing.T) {
 			startedAt: &start, maxQuestions: 15, maxMinutes: 15, wantAction: GuardFollowUp,
 		},
 		{
+			name: "reserve the last questions for unasked criteria", verdict: followUp, followUps: 0, questions: 13, elapsedMin: 5, remaining: 1, unasked: 2,
+			startedAt: &start, maxQuestions: 15, maxMinutes: 15, wantAction: GuardNextTopic,
+		},
+		{
 			name: "unknown verdict is treated as sufficient", verdict: JudgeVerdict{Verdict: "banana"}, followUps: 0, questions: 1, elapsedMin: 1, remaining: 2,
 			startedAt: &start, maxQuestions: 15, maxMinutes: 15, wantAction: GuardNextTopic,
 		},
@@ -105,6 +110,7 @@ func TestDecideGuard(t *testing.T) {
 				StartedAt:       tc.startedAt,
 				Now:             at(tc.elapsedMin),
 				RemainingTopics: tc.remaining,
+				UnaskedCriteria: tc.unasked,
 				MaxFollowUps:    maxFollowUpsPerTopic,
 				MaxQuestions:    tc.maxQuestions,
 				MaxMinutes:      tc.maxMinutes,

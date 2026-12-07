@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/aangwijaya/talent-scout-server/internal/http/handlers"
 	"github.com/aangwijaya/talent-scout-server/internal/session"
 	"github.com/aangwijaya/talent-scout-server/internal/store"
+	"github.com/aangwijaya/talent-scout-server/internal/transcribe"
 )
 
 func sessionCfg() config.Config {
@@ -493,5 +495,24 @@ func TestStartSessionCompleted(t *testing.T) {
 	code, _, _ := decodeError(t, rec)
 	if code != "session_completed" {
 		t.Errorf("code = %q, want session_completed", code)
+	}
+}
+
+func TestUploadAudioPassesInterviewLanguageAndJobVocabulary(t *testing.T) {
+	f := newAudioFixture(t, true, domain.SessionStatusActive, boolPtr(true), true)
+	rec := httptest.NewRecorder()
+	f.handler.UploadAudio(rec, audioRequest(t, f.raw, []byte("audio"), "audio/webm"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upload status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+
+	got := f.fake.LastOptions()
+	if got.Language != transcribe.LanguageEnglish {
+		t.Errorf("transcription language = %q, want %q", got.Language, transcribe.LanguageEnglish)
+	}
+	for _, term := range []string{"Svelte", "React"} {
+		if !slices.Contains(got.Vocabulary, term) {
+			t.Errorf("vocabulary = %v, want the job term %q", got.Vocabulary, term)
+		}
 	}
 }
